@@ -81,7 +81,7 @@ fn zip_entry_opts<'k, 'n>(base: zip::write::FileOptions<'k, 'n, ()>, len: u64) -
 /// Lo que no cabe en el comprimido (archivos especiales; enlaces en 7z) no se calla: se anota en
 /// los errores de la operación con su motivo.
 fn note_skipped(p: &Progress, name: &str, what: &str) {
-    let mut v = p.errors.lock().unwrap();
+    let mut v = p.errors.lock().unwrap_or_else(|e| e.into_inner());
     if v.len() < 500 {
         v.push(crate::i18n::tf("{}: omitido ({})", &[&name, &what]));
     }
@@ -324,13 +324,18 @@ pub fn unzip_to(src: &Path, dst: &Path, p: &Progress, ctx: &egui::Context, pass:
         let shown = rel.display().to_string();
         let target = dst.join(&rel);
         if zf.is_dir() {
-            fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+            // cada nivel se comprueba antes de crear el siguiente: un enlace de una entrada anterior
+            // no puede hacer que se creen carpetas fuera de `dst`
+            if !crate::archive::mkdirs_inside(&root, dst, &rel).map_err(|e| format!("{shown}: {e}"))? {
+                crate::archive::note_outside(p, &shown);
+                continue;
+            }
         } else {
             if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 // un enlace de una entrada anterior no puede llevar la escritura fuera de `dst`
                 if checked.as_deref() != Some(parent) {
-                    if !crate::archive::inside(&root, parent) {
+                    let prel = rel.parent().unwrap_or(Path::new(""));
+                    if !crate::archive::mkdirs_inside(&root, dst, prel).map_err(|e| format!("{shown}: {e}"))? {
                         crate::archive::note_outside(p, &shown);
                         continue;
                     }
@@ -886,11 +891,11 @@ mod clip_impl {
                 if !ok {
                     GlobalFree(h);
                 }
-                if !h2.is_null() && ok {
-                    if SetClipboardData(effect_format(), h2).is_null() {
-                        GlobalFree(h2);
-                    }
-                }
+            }
+            // `h2` sólo pasa a ser del portapapeles si SetClipboardData lo acepta; si no (o si falló
+            // lo anterior), se libera aquí
+            if !h2.is_null() && (!ok || SetClipboardData(effect_format(), h2).is_null()) {
+                GlobalFree(h2);
             }
             CloseClipboard();
             ok
@@ -962,7 +967,9 @@ mod clip_impl {
 }"#;
 
     pub fn set_files(paths: &[PathBuf], _cut: bool) -> bool {
-        if paths.is_empty() {
+        // sólo rutas absolutas: van como argumentos tras el guion y una que empezara por `-` se
+        // tomaría por una opción de osascript
+        if paths.is_empty() || paths.iter().any(|p| !p.is_absolute()) {
             return false;
         }
         Command::new("osascript")

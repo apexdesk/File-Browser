@@ -987,8 +987,10 @@ mod watch {
     static HANDLES: Mutex<Vec<(PathBuf, isize)>> = Mutex::new(Vec::new());
 
     pub fn stop() {
-        let hs: Vec<(PathBuf, isize)> = std::mem::take(&mut *HANDLES.lock().unwrap());
-        for (_, h) in hs {
+        // CancelIoEx con el cerrojo tomado: el hilo sólo cierra el manejador con el cerrojo y tras
+        // quitarlo de HANDLES, así que aquí nunca se cancela uno ya cerrado (o reutilizado)
+        let mut hs = HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, h) in hs.drain(..) {
             // despierta al hilo bloqueado en ReadDirectoryChangesW: sale y cierra el manejador
             unsafe {
                 let _ = CancelIoEx(HANDLE(h as *mut _), None);
@@ -999,7 +1001,7 @@ mod watch {
     /// Suelta la vigilancia de las unidades bajo `root` (antes de expulsarla: un manejador
     /// abierto haría que Windows la diera por «en uso»).
     pub fn release(root: &Path) {
-        let mut hs = HANDLES.lock().unwrap();
+        let mut hs = HANDLES.lock().unwrap_or_else(|e| e.into_inner());
         hs.retain(|(r, h)| {
             if !r.starts_with(root) && !root.starts_with(r) {
                 return true;
@@ -1013,7 +1015,7 @@ mod watch {
 
     /// Las unidades no cambian entre recorridos: si ya se vigilan, no se hace nada.
     pub fn restart(idx: Arc<Index>) {
-        if !HANDLES.lock().unwrap().is_empty() {
+        if !HANDLES.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             return;
         }
         for root in idx.roots() {
@@ -1031,7 +1033,7 @@ mod watch {
             };
             let Ok(h) = h else { continue };
             let raw = h.0 as isize;
-            HANDLES.lock().unwrap().push((root.clone(), raw));
+            HANDLES.lock().unwrap_or_else(|e| e.into_inner()).push((root.clone(), raw));
             let base = root.to_string_lossy().into_owned();
             crate::vfs::thread::spawn(move || {
                 let h = HANDLE(raw as *mut _);
@@ -1058,12 +1060,14 @@ mod watch {
                         mark_overflow();
                         continue;
                     }
-                    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, got as usize) };
+                    // nunca más allá del búfer, diga lo que diga `got`
+                    let avail = (got as usize).min(buf.len() * 4);
+                    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, avail) };
                     let mut off = 0usize;
-                    while off + 12 <= bytes.len() {
+                    while bytes.len().saturating_sub(off) >= 12 {
                         let next = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
                         let len = u32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap()) as usize;
-                        if off + 12 + len <= bytes.len() {
+                        if len <= bytes.len() - off - 12 {
                             let w: Vec<u16> = bytes[off + 12..off + 12 + len].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
                             let rel = String::from_utf16_lossy(&w);
                             let full = PathBuf::from(format!("{base}{rel}"));
@@ -1075,12 +1079,18 @@ mod watch {
                         if next == 0 {
                             break;
                         }
-                        off += next;
+                        let Some(o) = off.checked_add(next) else { break };
+                        off = o;
                     }
                 }
+                // se quita de HANDLES y se cierra con el cerrojo tomado: stop()/release() sólo llaman a
+                // CancelIoEx con él, así que nunca lo hacen sobre un manejador ya cerrado
+                let mut hs = HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+                hs.retain(|(_, x)| *x != raw);
                 unsafe {
                     let _ = CloseHandle(h);
                 }
+                drop(hs);
             });
         }
     }

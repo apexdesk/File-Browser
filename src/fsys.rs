@@ -552,12 +552,15 @@ pub enum Op {
 
 /// Crea una carpeta de datos privada (caché, índice): en unix solo la lee su usuario.
 pub fn private_dir(p: &Path) {
-    let _ = fs::create_dir_all(p);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        // se crea ya con 0700 (sin un momento con los permisos por defecto); si existía, se ajusta
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(p);
         let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o700));
     }
+    #[cfg(not(unix))]
+    let _ = fs::create_dir_all(p);
 }
 
 pub(crate) fn size_of_tree(p: &Path) -> u64 {
@@ -1393,7 +1396,9 @@ pub fn run_op(op: Op, ctx: egui::Context) -> Arc<Progress> {
                 *p.label.lock().unwrap() = t("Comprimiendo…").into();
                 match crate::tools::compress_paths(&srcs, &out, &opts, &p, &ctx) {
                     Ok(()) => {
-                        p.created.lock().unwrap().push(out.file_name().unwrap().to_string_lossy().into_owned());
+                        if let Some(n) = out.file_name() {
+                            p.created.lock().unwrap_or_else(|e| e.into_inner()).push(n.to_string_lossy().into_owned());
+                        }
                         p.pairs.lock().unwrap().push((out.clone(), out.clone()));
                     }
                     Err(e) => {

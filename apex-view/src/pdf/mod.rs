@@ -48,8 +48,8 @@ pub(crate) struct Doc {
 }
 
 impl Doc {
-    pub fn open(data: Vec<u8>, _limits: &Limits) -> Result<Doc, Error> {
-        let inner = render::Document::open(Arc::from(data), None)?;
+    pub fn open(data: Vec<u8>, limits: &Limits) -> Result<Doc, Error> {
+        let inner = render::Document::open(Arc::from(data), None, limits.max_pages)?;
         if inner.page_count() == 0 {
             return Err(Error::Malformed("the PDF file has no pages".into()));
         }

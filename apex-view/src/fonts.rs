@@ -97,12 +97,14 @@ impl Fonts {
         if let Some(b) = loaded.0.get(path) {
             return Some(b.clone());
         }
-        let mut file = std::fs::File::open(path).ok()?;
-        if file.metadata().ok()?.len() > MAX_FONT_FILE {
+        let file = std::fs::File::open(path).ok()?;
+        // Se lee con tope: el tamaño que da `metadata` puede cambiar, y un
+        // fichero especial no tiene ninguno.
+        let mut v = Vec::new();
+        file.take(MAX_FONT_FILE + 1).read_to_end(&mut v).ok()?;
+        if v.len() as u64 > MAX_FONT_FILE {
             return None;
         }
-        let mut v = Vec::new();
-        file.read_to_end(&mut v).ok()?;
         let b: Arc<[u8]> = Arc::from(v);
         if loaded.1 + b.len() > LOADED_CAP {
             loaded.0.clear();

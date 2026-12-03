@@ -92,7 +92,7 @@ impl Terminal {
                     match reader.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            parser.lock().unwrap().process(&buf[..n]);
+                            parser.lock().unwrap_or_else(|e| e.into_inner()).process(&buf[..n]);
                             ctx.request_repaint();
                         }
                     }
@@ -108,7 +108,7 @@ impl Terminal {
             let (child, alive, closed, ctx) = (child.clone(), alive.clone(), closed.clone(), ctx.clone());
             crate::vfs::thread::spawn(move || {
                 while !closed.load(Ordering::Acquire) && alive.load(Ordering::Acquire) {
-                    if !matches!(child.lock().unwrap().try_wait(), Ok(None)) {
+                    if !matches!(child.lock().unwrap_or_else(|e| e.into_inner()).try_wait(), Ok(None)) {
                         alive.store(false, Ordering::Release);
                         ctx.request_repaint();
                         break;
@@ -135,7 +135,7 @@ impl Terminal {
         if (rows, cols) != self.size && rows > 1 && cols > 5 {
             self.size = (rows, cols);
             let _ = self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
-            self.parser.lock().unwrap().screen_mut().set_size(rows, cols);
+            self.parser.lock().unwrap_or_else(|e| e.into_inner()).screen_mut().set_size(rows, cols);
         }
     }
 
@@ -143,13 +143,13 @@ impl Terminal {
     fn selected_text(&self) -> String {
         let Some((a, b)) = self.sel else { return String::new() };
         let (s, e) = if a <= b { (a, b) } else { (b, a) };
-        self.parser.lock().unwrap().screen().contents_between(s.0, s.1, e.0, e.1.saturating_add(1))
+        self.parser.lock().unwrap_or_else(|e| e.into_inner()).screen().contents_between(s.0, s.1, e.0, e.1.saturating_add(1))
     }
 
     /// Traduce eventos de egui a bytes para el PTY.
     fn feed_events(&mut self, ctx: &egui::Context) {
         let (events, mods): (Vec<egui::Event>, egui::Modifiers) = ctx.input(|i| (i.events.clone(), i.modifiers));
-        let app_cursor = self.parser.lock().unwrap().screen().application_cursor();
+        let app_cursor = self.parser.lock().unwrap_or_else(|e| e.into_inner()).screen().application_cursor();
         let mac = cfg!(target_os = "macos");
         let mut out: Vec<u8> = Vec::new();
         for e in events {
@@ -163,7 +163,7 @@ impl Terminal {
                 }
                 egui::Event::Paste(t) => {
                     // con «bracketed paste» el shell no ejecuta lo pegado hasta que el usuario pulse Intro
-                    let bp = self.parser.lock().unwrap().screen().bracketed_paste();
+                    let bp = self.parser.lock().unwrap_or_else(|e| e.into_inner()).screen().bracketed_paste();
                     if bp {
                         out.extend_from_slice(b"\x1b[200~");
                     }
@@ -256,7 +256,7 @@ impl Terminal {
         if !out.is_empty() {
             self.sel = None;
             self.scroll = 0.0;
-            self.parser.lock().unwrap().screen_mut().set_scrollback(0);
+            self.parser.lock().unwrap_or_else(|e| e.into_inner()).screen_mut().set_scrollback(0);
             self.send(&out);
         }
     }
@@ -304,7 +304,7 @@ impl Terminal {
                 let n = self.scroll.trunc() as isize;
                 if n != 0 {
                     self.scroll -= n as f32;
-                    let mut pr = self.parser.lock().unwrap();
+                    let mut pr = self.parser.lock().unwrap_or_else(|e| e.into_inner());
                     let cur = pr.screen().scrollback() as isize;
                     pr.screen_mut().set_scrollback((cur + n).max(0) as usize);
                 }
@@ -325,7 +325,7 @@ impl Terminal {
                 p.rect_filled(Rect::from_min_max(pos2(x0, y0), pos2(inner.left() + c1 as f32 * cw, y0 + ch)), 0.0, pal.sel);
             }
         }
-        let pr = self.parser.lock().unwrap();
+        let pr = self.parser.lock().unwrap_or_else(|e| e.into_inner());
         let screen = pr.screen();
         let (srow, scol) = screen.size();
         for r in 0..srow.min(rows) {
@@ -414,7 +414,7 @@ impl Drop for Terminal {
         self.closed.store(true, Ordering::Release);
         let child = self.child.clone();
         crate::vfs::thread::spawn(move || {
-            let mut c = child.lock().unwrap();
+            let mut c = child.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(c.try_wait(), Ok(None)) {
                 let _ = c.kill();
             }

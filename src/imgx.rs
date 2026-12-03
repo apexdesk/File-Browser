@@ -85,14 +85,14 @@ fn decode_psd(path: &Path, max: u32) -> Option<Decoded> {
     }
     // saltar color mode data, image resources y layer/mask info
     let mut p = 26;
-    let n = be32(data.get(p..p + 4)?);
+    let n = be32(data.get(p..)?.get(..4)?);
     p = p.checked_add(4)?.checked_add(n)?;
-    let n = be32(data.get(p..p + 4)?);
+    let n = be32(data.get(p..)?.get(..4)?);
     p = p.checked_add(4)?.checked_add(n)?;
     let n = if version == 2 {
-        u64::from_be_bytes(data.get(p..p + 8)?.try_into().ok()?) as usize
+        u64::from_be_bytes(data.get(p..)?.get(..8)?.try_into().ok()?) as usize
     } else {
-        be32(data.get(p..p + 4)?)
+        be32(data.get(p..)?.get(..4)?)
     };
     p = p.checked_add(if version == 2 { 8 } else { 4 })?.checked_add(n)?;
     let comp = be16(data.get(p..p.checked_add(2)?)?);
@@ -104,22 +104,26 @@ fn decode_psd(path: &Path, max: u32) -> Option<Decoded> {
     match comp {
         0 => {
             for c in 0..ch {
-                planes.push(data.get(p + c * plane..p + (c + 1) * plane)?.to_vec());
+                let a = c.checked_mul(plane)?.checked_add(p)?;
+                planes.push(data.get(a..a.checked_add(plane)?)?.to_vec());
             }
         }
         1 => {
             // PackBits: tabla de longitudes por fila y canal
             let rows = h * channels;
             let w_len = if version == 2 { 4 } else { 2 };
-            let mut q = p + rows * w_len;
+            let mut q = rows.checked_mul(w_len)?.checked_add(p)?;
             let row_w = w * bpc;
-            for c in 0..channels {
+            // sólo los `ch` primeros canales: el quinto ni se descomprime (el presupuesto de arriba cuenta 4)
+            for c in 0..ch {
                 let mut pl = Vec::with_capacity(plane);
                 for r in 0..h {
                     let k = c * h + r;
-                    let len = if version == 2 { be32(data.get(p + k * 4..p + k * 4 + 4)?) } else { be16(data.get(p + k * 2..p + k * 2 + 2)?) };
-                    let src = data.get(q..q.checked_add(len)?)?;
-                    q += len;
+                    let at = k.checked_mul(w_len)?.checked_add(p)?;
+                    let len = if version == 2 { be32(data.get(at..)?.get(..4)?) } else { be16(data.get(at..)?.get(..2)?) };
+                    let end = q.checked_add(len)?;
+                    let src = data.get(q..end)?;
+                    q = end;
                     let start = pl.len();
                     let mut i = 0;
                     while i < src.len() && pl.len() - start < row_w {
@@ -138,9 +142,7 @@ fn decode_psd(path: &Path, max: u32) -> Option<Decoded> {
                     }
                     pl.resize(start + row_w, 0);
                 }
-                if c < ch {
-                    planes.push(pl);
-                }
+                planes.push(pl);
             }
         }
         _ => return None,

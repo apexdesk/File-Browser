@@ -113,6 +113,15 @@ pub fn parse(uri: &str) -> Option<Parsed> {
     Some(Parsed { kind, host: host.to_string(), port, user, pass, path })
 }
 
+/// ¿Sirven `host` y los segmentos (ya descodificados) para formar una ruta UNC (`\\host\seg\…`)?
+/// Sin `\`, `/`, NUL, `.` ni `..`: con ellos la ruta podría llevar a otro servidor o recurso que el
+/// que se enseña.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn unc_ok(host: &str, path: &[String]) -> bool {
+    let bad = |s: &str| s.is_empty() || s == "." || s == ".." || s.contains(['\\', '/', '\0']);
+    !bad(host) && !path.iter().any(|s| bad(s))
+}
+
 /// «servidor:puerto» -> (servidor, puerto). IPv6 entre corchetes («[::1]:22» -> «::1»); sin
 /// corchetes y con varios «:» es una IPv6 sin puerto («fe80::1»).
 pub fn split_host_port(hp: &str) -> (&str, Option<u16>) {
@@ -231,6 +240,9 @@ mod imp {
         let p = parse(&l.uri).ok_or_else(|| t("Dirección no válida").to_string())?;
         if p.kind == Kind::Sftp {
             return sftp_connect(l, &p);
+        }
+        if !unc_ok(&p.host, &p.path) {
+            return Err(t("Dirección no válida").into());
         }
         let remote = match &p.kind {
             Kind::Smb => {
@@ -409,6 +421,10 @@ mod imp {
     }
 
     pub fn disconnect(path: &std::path::Path) -> Result<(), String> {
+        // sólo rutas absolutas: una que empiece por `-` se tomaría por una opción de diskutil
+        if !path.is_absolute() {
+            return Err(crate::i18n::t("ruta no válida").into());
+        }
         let o = Command::new("diskutil").arg("unmount").arg(path).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
         if o.status.success() || !path.v_exists() {
             CONNS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, q)| q != path);
@@ -456,5 +472,15 @@ mod tests {
         // ruta SFTP con bytes que no son UTF-8
         assert_eq!(raw_path("sftp://ana@h:22/home/ana/caf%E9/50%25"), b"/home/ana/caf\xE9/50%".to_vec());
         assert_eq!(raw_path("sftp://h"), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn unc_segments() {
+        let ok = parse("smb://nas/media/pelis").unwrap();
+        assert!(unc_ok(&ok.host, &ok.path));
+        for bad in ["smb://nas/a%5C..%5Cotro/x", "smb://nas/a/%2E%2E/x", "smb://nas/a%2Fb", "smb://na\\s/x", "smb://nas/a%00b"] {
+            let p = parse(bad).unwrap();
+            assert!(!unc_ok(&p.host, &p.path), "{bad}");
+        }
     }
 }

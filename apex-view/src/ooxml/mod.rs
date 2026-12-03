@@ -11,7 +11,7 @@ use vello_cpu::Pixmap;
 
 use crate::{Error, Limits};
 use xml::{Ev, Reader};
-pub(crate) use zip::ZipReader;
+pub(crate) use zip::{ZipIndex, ZipReader};
 #[cfg(test)]
 pub(crate) use zip::stored_zip;
 
@@ -191,17 +191,20 @@ pub(crate) struct Rel {
 /// An open package.
 pub(crate) struct Package {
     data: Vec<u8>,
+    /// Su directorio, leído una vez al abrirlo, con el presupuesto de lo
+    /// que se descomprime para todas las partes que se lean.
+    index: ZipIndex,
     pub limits: Limits,
 }
 
 impl Package {
     pub fn open(data: Vec<u8>, limits: &Limits) -> Result<Package, Error> {
-        ZipReader::new(&data, limits)?;
-        Ok(Package { data, limits: limits.clone() })
+        let index = ZipIndex::new(&data, limits)?;
+        Ok(Package { data, index, limits: limits.clone() })
     }
 
     pub fn zip(&self) -> Result<ZipReader<'_>, Error> {
-        ZipReader::new(&self.data, &self.limits)
+        Ok(self.index.reader(&self.data))
     }
 
     pub fn has(&self, name: &str) -> bool {

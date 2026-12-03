@@ -18,29 +18,33 @@ jobs:
     name: Tests (Linux)
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: System libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev libasound2-dev
-      # todo el espacio de trabajo (también apex-view y los crates de vendor/)
+      # todo el espacio de trabajo (el gestor y el servidor)
       - run: cargo test --release --workspace
+      # apex-view no es miembro del espacio de trabajo: sus pruebas van aparte
+      - run: cargo test --release --manifest-path apex-view/Cargo.toml
       # el arnés de capturas (característica `selftest`) también tiene que compilar
       - run: cargo check --features selftest
       # los avisos no hacen fallar; los errores de clippy (lints «deny») sí
       - name: Clippy
-        run: cargo clippy --release --workspace --all-targets
+        run: |
+          cargo clippy --release --workspace --all-targets
+          cargo clippy --release --manifest-path apex-view/Cargo.toml --all-targets
 
   audit:
     name: Dependency audit
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
         with:
           tool: cargo-audit
       # vulnerabilidades conocidas (RustSec) y versiones retiradas en Cargo.lock
@@ -58,11 +62,11 @@ jobs:
           - { name: windows-x86_64, os: windows-latest,   target: x86_64-pc-windows-msvc }
           - { name: windows-aarch64, os: windows-latest,  target: aarch64-pc-windows-msvc }
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          targets: ${{ matrix.target }}${{ matrix.name == 'macos' && ',x86_64-apple-darwin' || '' }}
-      - uses: Swatinem/rust-cache@v2
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.name }}
 
@@ -93,46 +97,7 @@ jobs:
           mkdir -p out
           cp target/${{ matrix.target }}/release/filebrowser.exe out/filebrowser-${{ matrix.name }}.exe
 
-      - name: Build (macOS universal app bundle)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          cargo build --release --bin filebrowser --target aarch64-apple-darwin
-          cargo build --release --bin filebrowser --target x86_64-apple-darwin
-          APP="File Browser.app"
-          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" out
-          lipo -create -output "$APP/Contents/MacOS/filebrowser" \
-            target/aarch64-apple-darwin/release/filebrowser target/x86_64-apple-darwin/release/filebrowser
-          mkdir icon.iconset
-          sips -z 128 128 assets/icon-512.png --out icon.iconset/icon_128x128.png
-          sips -z 256 256 assets/icon-512.png --out icon.iconset/icon_256x256.png
-          cp assets/icon-512.png icon.iconset/icon_512x512.png
-          iconutil -c icns icon.iconset -o "$APP/Contents/Resources/icon.icns"
-          cat > "$APP/Contents/Info.plist" <<PLIST
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0"><dict>
-            <key>CFBundleName</key><string>File Browser</string>
-            <key>CFBundleDisplayName</key><string>File Browser</string>
-            <key>CFBundleIdentifier</key><string>io.github.apexdesk.filebrowser</string>
-            <key>CFBundleExecutable</key><string>filebrowser</string>
-            <key>CFBundleIconFile</key><string>icon</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleDocumentTypes</key><array><dict>
-              <key>CFBundleTypeName</key><string>Folder</string>
-              <key>CFBundleTypeRole</key><string>Viewer</string>
-              <key>LSHandlerRank</key><string>Alternate</string>
-              <key>LSItemContentTypes</key><array><string>public.folder</string></array>
-            </dict></array>
-            <key>CFBundleShortVersionString</key><string>$(cargo pkgid | sed 's/.*[#@]//')</string>
-            <key>NSHighResolutionCapable</key><true/>
-            <key>LSMinimumSystemVersion</key><string>11.0</string>
-          </dict></plist>
-          PLIST
-          codesign --force --deep -s - "$APP"
-          ditto -c -k --keepParent "$APP" out/filebrowser-macos-universal.zip
-
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: filebrowser-${{ matrix.name }}
           path: out/*
@@ -149,43 +114,15 @@ jobs:
         include:
           - { name: macos,          os: macos-latest,     target: aarch64-apple-darwin }
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          targets: ${{ matrix.target }}${{ matrix.name == 'macos' && ',x86_64-apple-darwin' || '' }}
-      - uses: Swatinem/rust-cache@v2
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.name }}
 
-      - name: System libraries (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev libasound2-dev
-
-      - name: Build (Linux)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          cargo build --release --bin filebrowser --target ${{ matrix.target }}
-          mkdir -p stage out
-          cp target/${{ matrix.target }}/release/filebrowser stage/
-          cp assets/filebrowser-rs.desktop LICENSE stage/
-          cp assets/icon-256.png stage/filebrowser-rs.png
-          tar -C stage -czf out/filebrowser-${{ matrix.name }}.tar.gz .
-
-      - name: Build (Windows)
-        if: runner.os == 'Windows'
-        shell: bash
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
-        run: |
-          cargo build --release --bin filebrowser --target ${{ matrix.target }}
-          mkdir -p out
-          cp target/${{ matrix.target }}/release/filebrowser.exe out/filebrowser-${{ matrix.name }}.exe
-
       - name: Build (macOS universal app bundle)
-        if: runner.os == 'macOS'
         shell: bash
         run: |
           cargo build --release --bin filebrowser --target aarch64-apple-darwin
@@ -223,7 +160,7 @@ jobs:
           codesign --force --deep -s - "$APP"
           ditto -c -k --keepParent "$APP" out/filebrowser-macos-universal.zip
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: filebrowser-${{ matrix.name }}
           path: out/*
@@ -239,11 +176,11 @@ jobs:
           - { name: arm64,  abi: arm64-v8a,   target: aarch64-linux-android,    apk: FileBrowser.apk }
           - { name: armv7,  abi: armeabi-v7a, target: armv7-linux-androideabi,  apk: FileBrowser-armv7.apk }
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: android-${{ matrix.name }}
       - name: Android SDK and NDK
@@ -268,7 +205,7 @@ jobs:
           ANDROID_KS_ALIAS: ${{ secrets.ANDROID_KS_ALIAS }}
         run: ./android/build-apk.sh ${{ matrix.abi }}
       - run: mkdir -p out && cp target-android/${{ matrix.apk }} out/filebrowser-android-${{ matrix.name }}.apk
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: filebrowser-android-${{ matrix.name }}
           path: out/*
@@ -279,8 +216,8 @@ jobs:
     runs-on: ubuntu-22.04
     needs: [build]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: filebrowser-linux-x86_64
           path: in
@@ -294,7 +231,7 @@ jobs:
           ver=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           mkdir -p out
           flatpak/build.sh in/filebrowser-linux-x86_64.tar.gz "$ver" out/filebrowser-x86_64.flatpak
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: filebrowser-flatpak-x86_64
           path: out/*
@@ -305,14 +242,16 @@ jobs:
     runs-on: ubuntu-22.04
     needs: [build]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: filebrowser-linux-*
           path: in
       - name: Install nfpm
         run: |
           curl -fsSL -o nfpm.tgz https://github.com/goreleaser/nfpm/releases/download/v2.48.0/nfpm_2.48.0_Linux_x86_64.tar.gz
+          # suma publicada en checksums.txt de la release v2.48.0
+          echo "6d7f9a28b2f397934403950fcbba83f598b08d02edbe79a0815b3b4897341750  nfpm.tgz" | sha256sum -c -
           tar -xzf nfpm.tgz nfpm
           sudo mv nfpm /usr/local/bin/
       - name: Build packages
@@ -336,7 +275,7 @@ jobs:
             esac
           done
           ls -l
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: filebrowser-linux-packages
           path: out/*
@@ -347,8 +286,8 @@ jobs:
     runs-on: windows-latest
     needs: [build]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: filebrowser-windows-*
           path: in
@@ -395,7 +334,7 @@ jobs:
           }
           Remove-Item out/*.wixpdb
           Get-ChildItem out
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: filebrowser-windows-packages
           path: out/*
@@ -409,7 +348,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
@@ -436,7 +375,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: filebrowser-macos
           path: dist

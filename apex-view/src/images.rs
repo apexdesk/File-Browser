@@ -82,20 +82,25 @@ fn shrink(w: u32, h: u32, rgba: Vec<u8>) -> (u32, u32, Vec<u8>) {
     let (nw, nh) = ((w / k).max(1), (h / k).max(1));
     let mut out = vec![0u8; nw as usize * nh as usize * 4];
     for y in 0..nh {
+        // Las cajas se recortan al borde: con una proporción extrema (un
+        // lado menor que `k`) la caja no cabe entera en la imagen.
+        let (y0, y1) = (y * k, ((y + 1) * k).min(h));
         for x in 0..nw {
-            let mut sum = [0u32; 4];
-            for dy in 0..k {
-                let row = (y * k + dy) as usize * w as usize;
-                for dx in 0..k {
-                    let i = (row + (x * k + dx) as usize) * 4;
+            let (x0, x1) = (x * k, ((x + 1) * k).min(w));
+            let mut sum = [0u64; 4];
+            for yy in y0..y1 {
+                let row = yy as usize * w as usize;
+                for xx in x0..x1 {
+                    let i = (row + xx as usize) * 4;
                     for c in 0..4 {
-                        sum[c] += rgba[i + c] as u32;
+                        sum[c] += rgba[i + c] as u64;
                     }
                 }
             }
+            let n = (u64::from(y1 - y0) * u64::from(x1 - x0)).max(1);
             let o = (y as usize * nw as usize + x as usize) * 4;
             for c in 0..4 {
-                out[o + c] = (sum[c] / (k * k)) as u8;
+                out[o + c] = (sum[c] / n) as u8;
             }
         }
     }
@@ -139,5 +144,15 @@ mod tests {
         let mut small = Limits::default();
         small.max_image_pixels = 10;
         assert!(decode(&encoded(image::ImageFormat::Png), &small).is_none());
+    }
+
+    #[test]
+    fn shrink_extreme_aspect() {
+        // Un lado menor que el factor de reducción: la caja se recorta.
+        let (w, h, px) = shrink(10_000_000, 1, vec![200; 40_000_000]);
+        assert_eq!((w, h, px.len()), (5_000_000, 1, 20_000_000));
+        assert!(px.iter().all(|&b| b == 200));
+        let (w, h, _) = shrink(1, 10_000_000, vec![0; 40_000_000]);
+        assert_eq!((w, h), (1, 5_000_000));
     }
 }

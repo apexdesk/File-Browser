@@ -566,7 +566,9 @@ impl<'a> PdfFile<'a> {
             Obj::Array(a) => a,
             o => vec![o],
         };
-        for p in parts {
+        // Una matriz enorme que nombre una y otra vez un flujo que no da
+        // nada costaría descodificarlo cada vez: se mira hasta un tope.
+        for p in parts.into_iter().take(MAX_CONTENTS) {
             if let Obj::Stream(d, raw) = self.resolve(&p) {
                 // As much as one stream may give, for all of them (an array
                 // may name one huge stream many times).
@@ -592,11 +594,15 @@ impl<'a> PdfFile<'a> {
         if self.decode_left.get() == Some(0) {
             return Decoded { data: Vec::new(), codec: None };
         }
-        let out = self.decode_all(d, raw);
+        self.charge_decode(raw.len());
+        self.decode_all(d, raw)
+    }
+
+    /// Descuenta `n` bytes de lo que los flujos pueden dar aún.
+    fn charge_decode(&self, n: usize) {
         if let Some(left) = self.decode_left.get() {
-            self.decode_left.set(Some(left.saturating_sub(out.data.len().max(raw.len()))));
+            self.decode_left.set(Some(left.saturating_sub(n)));
         }
-        out
     }
 
     fn decode_all(&self, d: &Dict, raw: &[u8]) -> Decoded {
@@ -610,8 +616,20 @@ impl<'a> PdfFile<'a> {
             Obj::Array(a) => a.iter().map(|o| self.resolve(o).dict().cloned()).collect(),
             _ => Vec::new(),
         };
+        // Una cadena larga de filtros (cada uno hasta `MAX_DECODED`) haría
+        // un trabajo enorme para dar poco: más de `MAX_FILTERS` no se lee.
+        if filters.len() > MAX_FILTERS {
+            return Decoded { data: Vec::new(), codec: None };
+        }
         let mut data = raw.to_vec();
         for (i, f) in filters.iter().enumerate() {
+            // Cada paso cuenta lo que da, no sólo el último.
+            if i > 0 {
+                self.charge_decode(data.len());
+                if self.decode_left.get() == Some(0) {
+                    return Decoded { data: Vec::new(), codec: None };
+                }
+            }
             let parm = parms.get(i).cloned().flatten();
             let int = |k: &str, def: i64| parm.as_ref().and_then(|p| p.get(k)).and_then(|o| self.resolve(o).int()).unwrap_or(def);
             data = match &**f {
@@ -623,6 +641,9 @@ impl<'a> PdfFile<'a> {
                 "Crypt" => data,
                 _ => return Decoded { data, codec: Some(f.clone()) },
             };
+        }
+        if !filters.is_empty() {
+            self.charge_decode(data.len());
         }
         Decoded { data, codec: None }
     }
@@ -712,6 +733,12 @@ fn scan(data: &[u8]) -> (HashMap<u32, usize>, Dict) {
 /// The most one filter of a stream may make: a few kilobytes inflating
 /// to gigabytes (a "bomb") stop here, with what came before.
 pub(super) const MAX_DECODED: usize = 256 << 20;
+
+/// The most filters a stream may chain.
+const MAX_FILTERS: usize = 16;
+
+/// The most streams a page's `/Contents` array may join.
+const MAX_CONTENTS: usize = 8192;
 
 /// How many objects may be loading at once, each for the one before.
 const MAX_LOAD_DEPTH: usize = 32;
@@ -1213,5 +1240,22 @@ mod tests {
         let codes = vec![0x55u8; 20_000];
         let _ = lzw(&codes, true);
         let _ = lzw(&codes, false);
+    }
+
+    #[test]
+    fn filter_chains_are_capped_and_charged() {
+        let f = PdfFile::of_objects(HashMap::new(), Dict::default());
+        let chain = |n: usize| Dict::of(vec![("Filter", Obj::Array((0..n).map(|_| Obj::name_of("ASCIIHexDecode")).collect()))]);
+        assert_eq!(f.decode(&Dict::of(vec![("Filter", Obj::name_of("AHx"))]), b"41").data, b"A");
+        // Una cadena más larga que el tope no se lee.
+        assert!(f.decode(&chain(MAX_FILTERS + 1), b"41").data.is_empty());
+        assert!(f.decode(&chain(10_000), b"41").data.is_empty());
+        // Cada paso cuenta contra el presupuesto, no sólo el resultado.
+        f.set_decode_budget(Some(100));
+        let raw = vec![b'0'; 60];
+        f.decode(&chain(2), &raw);
+        // 60 de entrada + 30 del primer paso (el segundo, de bytes cero,
+        // no da nada); antes sólo contaban los 60 de entrada.
+        assert_eq!(f.set_decode_budget(None), Some(10));
     }
 }

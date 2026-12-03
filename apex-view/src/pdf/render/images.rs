@@ -21,8 +21,10 @@ const NO_SIZE: (f64, f64) = (f64::INFINITY, f64::INFINITY);
 
 /// The pixels of image `d`. `fill` is the colour (RGBA) of stencil masks;
 /// `res` the resources for named colour spaces (inline images); `size`
-/// about the pixels it is drawn at (huge images are read smaller).
-pub fn decode(f: &PdfFile, d: &Dict, raw: &[u8], fill: [u8; 4], res: Option<&Dict>, size: (f64, f64)) -> Option<Rgba> {
+/// about the pixels it is drawn at (huge images are read smaller);
+/// `max_pixels` the most an image may have (but JPEG 2000, read smaller).
+pub fn decode(f: &PdfFile, d: &Dict, raw: &[u8], fill: [u8; 4], res: Option<&Dict>, size: (f64, f64), max_pixels: usize) -> Option<Rgba> {
+    let max_px = MAX_PIXELS.min(max_pixels);
     let w = f.key_num(d, "Width").or_else(|| f.key_num(d, "W"))?.max(0.0) as usize;
     let h = f.key_num(d, "Height").or_else(|| f.key_num(d, "H"))?.max(0.0) as usize;
     let mask = matches!(f.key(d, "ImageMask"), Obj::Bool(true)) || matches!(f.key(d, "IM"), Obj::Bool(true));
@@ -32,14 +34,14 @@ pub fn decode(f: &PdfFile, d: &Dict, raw: &[u8], fill: [u8; 4], res: Option<&Dic
         Obj::Array(a) => a.last().is_some_and(|o| f.resolve(o).name() == Some("JPXDecode")),
         _ => false,
     };
-    if w == 0 || h == 0 || w.saturating_mul(h) > MAX_PIXELS && (mask || !jpx_filter) {
+    if w == 0 || h == 0 || w.saturating_mul(h) > max_px && (mask || !jpx_filter) {
         return None;
     }
     let decode_arr: Vec<f32> = f.nums(d.get("Decode").or_else(|| d.get("D")).unwrap_or(&Obj::Null)).into_iter().map(|v| v as f32).collect();
     let mut dec = f.decode(d, raw);
     // Only JPEG 2000 itself is read smaller: another codec before it in the
     // chain would take every pixel.
-    if w.saturating_mul(h) > MAX_PIXELS && dec.codec.as_deref() != Some("JPXDecode") {
+    if w.saturating_mul(h) > max_px && dec.codec.as_deref() != Some("JPXDecode") {
         return None;
     }
     let bilevel = bilevel(f, d, &mut dec, w, h)?;
@@ -110,6 +112,11 @@ fn gray(f: &PdfFile, d: &Dict, raw: &[u8], stencil: bool) -> Option<Rgba> {
     // Reading still goes over every pixel (and CCITT and JBIG2 masks are
     // decoded whole first): past 64 times the kept size, no mask.
     if k > 8 {
+        return None;
+    }
+    // Con una proporción extrema (un lado menor que `k`) el mask reducido
+    // no baja a `MASK_PIXELS`: tampoco se lee.
+    if k > 1 && w.div_ceil(k).saturating_mul(h.div_ceil(k)) > 2 * MASK_PIXELS {
         return None;
     }
     let decode_arr: Vec<f32> = f.nums(d.get("Decode").unwrap_or(&Obj::Null)).into_iter().map(|v| v as f32).collect();
@@ -184,7 +191,7 @@ fn reduce(data: &[u8], w: usize, h: usize, bpc: usize, k: usize, map: impl Fn(u1
 /// Sets the alpha of `px` from mask values (one byte per pixel), scaled to
 /// the image's size.
 fn apply_alpha(px: &mut Rgba, a: &Rgba) {
-    if a.w == 0 || a.h == 0 || a.data.len() < a.w * a.h || px.data.len() < px.w * px.h * 4 {
+    if a.w == 0 || a.h == 0 || px.w == 0 || px.h == 0 || a.data.len() < a.w * a.h || px.data.len() < px.w * px.h * 4 {
         return;
     }
     // A finer mask: the image enlarged to it first, so the mask's shape
@@ -221,7 +228,7 @@ fn jpeg(data: &[u8], cs: &Cs, decode: &[f32], size: (f64, f64)) -> Option<Rgba> 
     let input = dec.input_colorspace()?;
     let info = dec.info()?;
     let (w, h) = (info.width as usize, info.height as usize);
-    if w.saturating_mul(h) > MAX_PIXELS {
+    if w == 0 || h == 0 || w.saturating_mul(h) > MAX_PIXELS {
         return None;
     }
     let invert = decode.first().is_some_and(|&v| v > 0.5);
@@ -636,6 +643,27 @@ mod tests {
         assert!(px.data.iter().all(|&b| b == 255));
         apply_alpha(&mut px, &Rgba { w: 2, h: 2, data: vec![0; 4] });
         assert_eq!(px.data[3], 0);
+    }
+
+    #[test]
+    fn zero_size_images_are_left_alone() {
+        let mut px = Rgba { w: 0, h: 5, data: Vec::new() };
+        apply_alpha(&mut px, &Rgba { w: 8, h: 8, data: vec![0; 64] });
+        assert!(px.data.is_empty());
+        let mut px = Rgba { w: 5, h: 0, data: Vec::new() };
+        apply_alpha(&mut px, &Rgba { w: 8, h: 8, data: vec![0; 64] });
+        assert!(px.data.is_empty());
+    }
+
+    #[test]
+    fn thin_huge_masks_are_left_out() {
+        let f = PdfFile::of_objects(std::collections::HashMap::new(), Dict::default());
+        let d = Dict::of(vec![("Width", Obj::Int(250_000_000)), ("Height", Obj::Int(1))]);
+        assert!(gray(&f, &d, &[], false).is_none());
+        // Un mask grande y cuadrado sí se lee, reducido.
+        let d = Dict::of(vec![("Width", Obj::Int(8000)), ("Height", Obj::Int(8000)), ("BitsPerComponent", Obj::Int(8))]);
+        let m = gray(&f, &d, &[], false).unwrap();
+        assert!(m.w * m.h <= MASK_PIXELS);
     }
 
     #[test]

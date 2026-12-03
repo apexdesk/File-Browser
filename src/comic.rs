@@ -128,7 +128,11 @@ fn open_rar(path: &Path, only_first: bool, cancel: &dyn Fn() -> bool) -> Result<
                 }
                 continue;
             }
+            // unrar no da más de lo declarado; aun así se comprueba lo leído
             let (data, next) = h.read().map_err(|_| fail())?;
+            if data.len() as u64 > MAX_PAGE_BYTES {
+                return Err(fail());
+            }
             total += data.len() as u64;
             if total > 1 << 30 {
                 return Err(fail());

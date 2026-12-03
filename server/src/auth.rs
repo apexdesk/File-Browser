@@ -143,11 +143,24 @@ mod tests {
         assert!(!c.check(None));
     }
 
+    /// Cambiar el entorno con otros hilos de prueba en marcha no es seguro (`set_var`/`remove_var`
+    /// mientras otro hilo lee una variable): la prueba se repite en un proceso hijo que ya arranca con
+    /// `FB_PASSWORD` y ejecuta solo esta prueba, en un único hilo.
     #[test]
     fn la_variable_de_la_contrasena_no_se_queda_en_el_entorno() {
-        // SAFETY: ninguna otra prueba usa esta variable
-        unsafe { std::env::set_var("FB_PASSWORD", "una-clave-larga") };
-        assert_eq!(read_password(None).unwrap(), "una-clave-larga");
-        assert!(std::env::var_os("FB_PASSWORD").is_none());
+        const NAME: &str = "auth::tests::la_variable_de_la_contrasena_no_se_queda_en_el_entorno";
+        if std::env::var_os("FB_TEST_CHILD").is_some() {
+            assert_eq!(read_password(None).unwrap(), "una-clave-larga");
+            assert!(std::env::var_os("FB_PASSWORD").is_none());
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--test-threads=1", "--nocapture"])
+            .env("FB_TEST_CHILD", "1")
+            .env("FB_PASSWORD", "una-clave-larga")
+            .output()
+            .unwrap();
+        let txt = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && txt.contains("1 passed"), "{txt}{}", String::from_utf8_lossy(&out.stderr));
     }
 }

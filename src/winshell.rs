@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use windows::core::{w, Interface, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Storage::FileSystem::GetVolumeInformationW;
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -98,6 +98,23 @@ pub fn context_menu(paths: &[PathBuf], background: bool) -> bool {
     unsafe { context_menu_inner(paths, background).is_some() }
 }
 
+/// COM en este hilo mientras viva el valor (como en sysapps.rs).
+struct Com(bool);
+impl Com {
+    fn init() -> Com {
+        // SAFETY: inicialización de COM en el hilo actual; se deshace en Drop si tuvo éxito.
+        Com(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
+    }
+}
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: empareja el CoInitializeEx que tuvo éxito en este mismo hilo.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 /// # Safety
 /// Igual que `owner_window`: desde el hilo que muestra el menú.
 unsafe fn context_menu_inner(paths: &[PathBuf], background: bool) -> Option<()> {
@@ -105,7 +122,8 @@ unsafe fn context_menu_inner(paths: &[PathBuf], background: bool) -> Option<()> 
     // al final; los hijos de ILFindLastID apuntan dentro de esos PIDL, que siguen vivos mientras se
     // usan; el menú se destruye tras TrackPopupMenuEx.
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // se declara el primero para soltarse el último, tras los objetos COM y los PIDL
+        let _com = Com::init();
         let mut pidls: Vec<*mut ITEMIDLIST> = Vec::new();
         // el menú es de una sola carpeta: los de otra (resultados de búsqueda) se dejan fuera
         let dir = paths[0].parent();

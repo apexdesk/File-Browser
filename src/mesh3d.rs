@@ -786,6 +786,8 @@ fn load_gltf(path: &Path) -> Result<Mesh, String> {
 
 const MAX_PBR_VERTS: usize = 5_000_000;
 const MAX_TEX_SIDE: u32 = 2048;
+/// Tope de bytes RGBA de todas las texturas de un modelo juntas (96 de 2048² serían 1,5 GiB).
+const MAX_TEX_BYTES: usize = 512 << 20;
 
 fn jnum(j: Option<&crate::markup::Json>, d: f32) -> f32 {
     j.and_then(|x| x.num()).map(|x| x as f32).unwrap_or(d)
@@ -840,7 +842,14 @@ impl Gltf {
         let d = if bytes.starts_with(&[0xFF, 0xD8]) {
             crate::thumbs::decode_jpeg_from(std::io::Cursor::new(bytes), MAX_TEX_SIDE, 1)?
         } else {
-            let img = image::load_from_memory(bytes).ok()?;
+            // límites explícitos (como en comic.rs): una cabecera que declara medidas enormes no reserva nada
+            let mut r = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+            let mut lim = image::Limits::default();
+            lim.max_image_width = Some(32768);
+            lim.max_image_height = Some(32768);
+            lim.max_alloc = Some(256 << 20);
+            r.limits(lim);
+            let img = r.decode().ok()?;
             let img = if img.width() > MAX_TEX_SIDE || img.height() > MAX_TEX_SIDE { img.thumbnail(MAX_TEX_SIDE, MAX_TEX_SIDE) } else { img };
             let rgba = img.into_rgba8();
             crate::thumbs::Decoded { w: rgba.width() as usize, h: rgba.height() as usize, rgba: rgba.into_raw() }
@@ -913,6 +922,7 @@ impl Gltf {
         }
         // imágenes usadas
         let mut img_of: Vec<Option<usize>> = vec![None; jimg.len()];
+        let mut tex_bytes = 0usize;
         for (ti, t) in jtex.iter().enumerate() {
             if !used[ti] {
                 pbr.textures.push(Tex { image: 0, wrap_s: 0x2901, wrap_t: 0x2901 });
@@ -924,10 +934,14 @@ impl Gltf {
             let (ws, wt) = (wrap_code(smp.and_then(|s| s.get("wrapS")).and_then(|x| x.num())), wrap_code(smp.and_then(|s| s.get("wrapT")).and_then(|x| x.num())));
             let mut image = 0;
             if let Some(si) = src.filter(|i| *i < jimg.len()) {
-                if img_of[si].is_none() && pbr.images.len() < 96 {
+                if img_of[si].is_none() && pbr.images.len() < 96 && tex_bytes < MAX_TEX_BYTES {
                     if let Some(im) = self.image_bytes(&jimg[si], dir).and_then(|b| Self::decode_image(&b)) {
-                        img_of[si] = Some(pbr.images.len());
-                        pbr.images.push(im);
+                        // pasado el tope conjunto, el resto de texturas quedan sin imagen
+                        tex_bytes = tex_bytes.saturating_add(im.rgba.len());
+                        if tex_bytes <= MAX_TEX_BYTES {
+                            img_of[si] = Some(pbr.images.len());
+                            pbr.images.push(im);
+                        }
                     }
                 }
                 if let Some(k) = img_of[si] {

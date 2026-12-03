@@ -135,11 +135,20 @@ impl Document {
     }
 
     pub fn open_path_with(path: &Path, limits: Limits, fonts: Fonts) -> Result<Document, Error> {
-        let len = std::fs::metadata(path)?.len();
+        use std::io::Read;
+        // Se lee con tope, no según `metadata`: el fichero puede crecer
+        // entre medias, y uno especial (una FIFO, /dev/zero) no tiene tamaño.
+        let file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
         if len > limits.max_file_bytes {
             return Err(Error::TooLarge);
         }
-        Document::open_with(std::fs::read(path)?, limits, fonts)
+        let mut data = Vec::with_capacity(len as usize);
+        file.take(limits.max_file_bytes.saturating_add(1)).read_to_end(&mut data)?;
+        if data.len() as u64 > limits.max_file_bytes {
+            return Err(Error::TooLarge);
+        }
+        Document::open_with(data, limits, fonts)
     }
 
     /// Opens a document from its bytes. `fonts` can be shared by every
@@ -151,7 +160,7 @@ impl Document {
         if encrypted_package(&data) {
             return Err(Error::Encrypted);
         }
-        let inner = match sniff(&data) {
+        let inner = match sniff_with(&data, &limits) {
             #[cfg(feature = "pdf")]
             Some(Format::Pdf) => Inner::Pdf(pdf::Doc::open(data, &limits)?),
             #[cfg(feature = "docx")]
@@ -316,6 +325,12 @@ impl Document {
 /// The format of a file by its first bytes (and, for zip packages, the
 /// names of their parts).
 pub fn sniff(data: &[u8]) -> Option<Format> {
+    sniff_with(data, &Limits::default())
+}
+
+/// [`sniff`] within `limits` (those the document is opened with).
+#[cfg_attr(not(any(feature = "ooxml", feature = "doc", feature = "xls", feature = "ppt")), allow(unused_variables))]
+fn sniff_with(data: &[u8], limits: &Limits) -> Option<Format> {
     let head = &data[..data.len().min(1024)];
     if head.trim_ascii_start().starts_with(b"{\\rtf") {
         return Some(Format::Rtf);
@@ -325,7 +340,7 @@ pub fn sniff(data: &[u8]) -> Option<Format> {
     }
     #[cfg(any(feature = "doc", feature = "xls", feature = "ppt"))]
     if ole::is_ole(data)
-        && let Ok(f) = ole::Ole::open(data, &Limits::default())
+        && let Ok(f) = ole::Ole::open(data, limits)
     {
         if f.has("WordDocument") {
             return Some(Format::Doc);
@@ -339,7 +354,7 @@ pub fn sniff(data: &[u8]) -> Option<Format> {
     }
     #[cfg(feature = "ooxml")]
     if data.starts_with(b"PK\x03\x04")
-        && let Ok(z) = ooxml::ZipReader::new(data, &Limits::default())
+        && let Ok(z) = ooxml::ZipReader::new(data, limits)
     {
         if z.contains("word/document.xml") {
             return Some(Format::Docx);

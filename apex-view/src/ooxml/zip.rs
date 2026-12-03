@@ -29,8 +29,9 @@ struct Entry {
     offset: usize,
 }
 
-pub struct ZipReader<'a> {
-    data: &'a [u8],
+/// The directory of a package, read once: a [`ZipReader`] over the same
+/// bytes reads its parts (see [`ZipIndex::reader`]).
+pub struct ZipIndex {
     entries: Vec<Entry>,
     /// Where each name is in `entries` (the first of its name), as
     /// written and in lowercase: packages may have very many.
@@ -45,10 +46,36 @@ pub struct ZipReader<'a> {
     ratio: usize,
 }
 
+/// The directory owned, or that of a package kept open.
+enum Index<'a> {
+    Owned(Box<ZipIndex>),
+    Borrowed(&'a ZipIndex),
+}
+
+pub struct ZipReader<'a> {
+    data: &'a [u8],
+    index: Index<'a>,
+}
+
 /// Most one part read whole may inflate to, whatever size it claims.
 const PART_CAP: usize = 1 << 30;
 impl<'a> ZipReader<'a> {
     pub fn new(data: &'a [u8], limits: &crate::Limits) -> Result<Self, Error> {
+        Ok(ZipReader { data, index: Index::Owned(Box::new(ZipIndex::new(data, limits)?)) })
+    }
+
+    fn index(&self) -> &ZipIndex {
+        match &self.index {
+            Index::Owned(i) => i,
+            Index::Borrowed(i) => i,
+        }
+    }
+}
+
+impl ZipIndex {
+    /// El directorio de `data`. El presupuesto de lo que se descomprime
+    /// es el del índice: todos los lectores que dé lo comparten.
+    pub fn new(data: &[u8], limits: &crate::Limits) -> Result<Self, Error> {
         if data.len() < 22 {
             return Err(bad("not a valid ZIP file"));
         }
@@ -118,28 +145,38 @@ impl<'a> ZipReader<'a> {
         let budget = std::sync::atomic::AtomicUsize::new(usize::try_from(limits.max_unpacked_bytes).unwrap_or(usize::MAX));
         let part_cap = usize::try_from(limits.max_part_bytes).unwrap_or(usize::MAX).min(PART_CAP);
         let ratio = usize::try_from(limits.max_ratio).unwrap_or(usize::MAX).max(1);
-        Ok(ZipReader { data, entries, by_name, by_lower, budget, part_cap, ratio })
+        Ok(ZipIndex { entries, by_name, by_lower, budget, part_cap, ratio })
     }
 
+    /// A reader of the parts of `data`, the bytes this directory was read
+    /// from.
+    pub fn reader<'a>(&'a self, data: &'a [u8]) -> ZipReader<'a> {
+        ZipReader { data, index: Index::Borrowed(self) }
+    }
+}
+
+impl<'a> ZipReader<'a> {
     pub fn contains(&self, name: &str) -> bool {
-        self.by_name.contains_key(name)
+        self.index().by_name.contains_key(name)
     }
 
     /// The name `name` is stored under (found as [`ZipReader::read`] finds
     /// it: without a leading `/`, or in another case).
     pub fn entry_name(&self, name: &str) -> Option<&str> {
         let name = name.trim_start_matches('/');
-        self.by_name.get(name).or_else(|| self.by_lower.get(&name.to_ascii_lowercase())).map(|&i| self.entries[i].name.as_str())
+        let x = self.index();
+        x.by_name.get(name).or_else(|| x.by_lower.get(&name.to_ascii_lowercase())).map(|&i| x.entries[i].name.as_str())
     }
 
     /// The entry `name` and its data as stored.
     fn raw(&self, name: &str) -> Result<(&Entry, &'a [u8]), Error> {
         let name = name.trim_start_matches('/');
-        let e = self
+        let x = self.index();
+        let e = x
             .by_name
             .get(name)
-            .or_else(|| self.by_lower.get(&name.to_ascii_lowercase()))
-            .map(|&i| &self.entries[i])
+            .or_else(|| x.by_lower.get(&name.to_ascii_lowercase()))
+            .map(|&i| &x.entries[i])
             .ok_or_else(|| bad(format!("missing part '{}' in package", name)))?;
         let d = self.data;
         if u32_at(d, e.offset)? != 0x0403_4b50 {
@@ -154,19 +191,21 @@ impl<'a> ZipReader<'a> {
 
     pub fn read(&self, name: &str) -> Result<Vec<u8>, Error> {
         let (e, raw) = self.raw(name)?;
+        let x = self.index();
         match e.method {
             0 => {
-                if !self.charge(raw.len()) {
+                // Guardada tal cual: también se atiene al tope de una parte.
+                if raw.len() > x.part_cap || !self.charge(raw.len()) {
                     return Err(bad("ZIP package too large"));
                 }
                 Ok(raw.to_vec())
             }
             8 => {
                 use std::sync::atomic::Ordering;
-                let left = self.budget.load(Ordering::Relaxed);
+                let left = x.budget.load(Ordering::Relaxed);
                 // A part that fails still took the work: read again and
                 // again, it would cost that each time.
-                let out = miniz_oxide::inflate::decompress_to_vec_with_limit(raw, inflate_limit(e, self.part_cap, self.ratio).min(left)).map_err(|err| {
+                let out = miniz_oxide::inflate::decompress_to_vec_with_limit(raw, inflate_limit(e, x.part_cap, x.ratio).min(left)).map_err(|err| {
                     self.charge(err.output.len().max(raw.len()));
                     bad(format!("could not decompress '{}'", e.name))
                 })?;
@@ -181,7 +220,7 @@ impl<'a> ZipReader<'a> {
     /// false when there weren't that many left.
     fn charge(&self, n: usize) -> bool {
         use std::sync::atomic::Ordering;
-        let before = self.budget.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| Some(b.saturating_sub(n)));
+        let before = self.index().budget.try_update(Ordering::Relaxed, Ordering::Relaxed, |b| Some(b.saturating_sub(n)));
         before.is_ok_and(|b| b >= n)
     }
 
@@ -265,6 +304,22 @@ mod tests {
         let r = ZipReader::new(&z, &crate::Limits::default()).unwrap();
         assert_eq!(r.read("b/c.txt").unwrap(), b"hello");
         assert_eq!(r.read("a.xml").unwrap(), b"<a/>");
+    }
+
+    #[test]
+    fn caps_hold_across_reads() {
+        let z = stored_zip(&[("a", &[1; 100]), ("b", &[2; 100])]);
+        // Una parte guardada mayor que el tope de una parte se rechaza.
+        let mut l = crate::Limits::default();
+        l.max_part_bytes = 50;
+        assert!(ZipReader::new(&z, &l).unwrap().read("a").is_err());
+        // El presupuesto es el del paquete abierto, no el de cada lectura.
+        let mut l = crate::Limits::default();
+        l.max_unpacked_bytes = 150;
+        let pkg = super::super::Package::open(z, &l).unwrap();
+        assert!(pkg.read("a").is_ok());
+        assert!(pkg.read("b").is_err());
+        assert!(pkg.read("a").is_err());
     }
 
     #[test]

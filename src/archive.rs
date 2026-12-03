@@ -122,8 +122,61 @@ impl<R: Read> Read for Deadline<R> {
     }
 }
 
-fn safe(rel: &Path) -> bool {
+/// ¿Es `rel` un nombre de entrada relativo que no escapa de la carpeta de destino? Además de lo que
+/// ve `Path::components` se tratan `\` como separador (en Unix es un carácter más, pero unrar o
+/// sevenz pueden convertirlo y en Windows lo es), y se rechazan NUL, `..` entre `\` y unidades
+/// (`C:`) aunque el sistema actual no las entienda.
+pub(crate) fn safe(rel: &Path) -> bool {
+    let s = rel.to_string_lossy();
+    let b = s.as_bytes();
+    if s.contains('\0') || s.starts_with(['/', '\\']) || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
+        return false;
+    }
+    if s.split(['/', '\\']).any(|part| part == "..") {
+        return false;
+    }
     rel.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
+/// Crea `dst/rel` carpeta a carpeta y comprueba, antes de crear la siguiente, que cada una
+/// (resueltos sus enlaces) sigue dentro de `root` (la forma canónica de `dst`). Así un enlace de una
+/// entrada anterior nunca hace que se creen carpetas fuera. `Ok(false)` si alguna escapa.
+pub(crate) fn mkdirs_inside(root: &Path, dst: &Path, rel: &Path) -> io::Result<bool> {
+    let mut cur = dst.to_path_buf();
+    if !inside(root, &cur) {
+        return Ok(false);
+    }
+    for c in rel.components() {
+        match c {
+            Component::Normal(n) => cur.push(n),
+            Component::CurDir => continue,
+            _ => return Ok(false),
+        }
+        // si ya hay algo con ese nombre, decide la comprobación de abajo (resuelve los enlaces)
+        if let Err(e) = fs::create_dir(&cur)
+            && fs::symlink_metadata(&cur).is_err()
+        {
+            return Err(e);
+        }
+        if !inside(root, &cur) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Escribe una entrada de 7z con `default_entry_extract_fn` sin pasar de `cap` bytes reales (el
+/// tamaño declarado en la cabecera puede mentir). Devuelve los bytes leídos; más de `cap` es error.
+#[cfg(not(target_arch = "wasm32"))]
+fn sevenz_capped(entry: &sevenz_rust2::ArchiveEntry, rd: &mut dyn Read, dest: &std::path::PathBuf, cap: u64) -> Result<u64, sevenz_rust2::Error> {
+    let lim = cap.saturating_add(1);
+    let mut r = rd.take(lim);
+    sevenz_rust2::default_entry_extract_fn(entry, &mut r, dest)?;
+    let n = lim - r.limit();
+    if n > cap {
+        return Err(sevenz_rust2::Error::Other(crate::i18n::t("el contenido descomprimido supera el límite permitido").into()));
+    }
+    Ok(n)
 }
 
 /// ¿Puede crearse, dentro de `root` (ya canónica), un enlace simbólico en la carpeta `parent`
@@ -177,9 +230,17 @@ fn tar_dest(dst: &Path, rel: &Path) -> Option<std::path::PathBuf> {
 
 /// Fuera de la carpeta de destino: no se extrae y se avisa.
 pub(crate) fn note_outside(p: &Progress, name: &str) {
-    let mut v = p.errors.lock().unwrap();
+    let mut v = p.errors.lock().unwrap_or_else(|e| e.into_inner());
     if v.len() < 500 {
         v.push(crate::i18n::tf("{}: omitido ({})", &[&name, &crate::i18n::t("fuera de la carpeta de destino")]));
+    }
+}
+
+/// Tipo de entrada que no se extrae (enlace duro, dispositivo, FIFO): se omite y se avisa.
+fn note_unsupported(p: &Progress, name: &str) {
+    let mut v = p.errors.lock().unwrap_or_else(|e| e.into_inner());
+    if v.len() < 500 {
+        v.push(crate::i18n::tf("{}: omitido ({})", &[&name, &crate::i18n::t("no soportado")]));
     }
 }
 
@@ -258,9 +319,17 @@ pub fn read_entry(src: &Path, entry: &str, dst: &Path, max: u64) -> Result<std::
         return Err(crate::i18n::t("ruta no válida").into());
     }
     crate::fsys::private_dir(dst);
+    let root = fs::canonicalize(dst).map_err(|e| e.to_string())?;
     let out = dst.join(entry);
-    if let Some(d) = out.parent() {
-        fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    // las carpetas intermedias se crean comprobando que no salen de `dst` (enlaces previos)
+    if let Some(d) = Path::new(entry).parent()
+        && !mkdirs_inside(&root, dst, d).map_err(|e| e.to_string())?
+    {
+        return Err(crate::i18n::t("ruta no válida").into());
+    }
+    // nunca se escribe a través de un enlace que ya estuviera en su sitio
+    if fs::symlink_metadata(&out).is_ok_and(|m| m.v_is_symlink()) {
+        let _ = fs::remove_file(&out);
     }
     let too_big = || crate::i18n::t("el archivo es demasiado grande para la vista previa").to_string();
     let copy_limited = |r: &mut dyn Read, size: u64| -> Result<(), String> {
@@ -310,7 +379,8 @@ pub fn read_entry(src: &Path, entry: &str, dst: &Path, max: u64) -> Result<std::
             let f = File::open(src).map_err(|e| e.to_string())?;
             sevenz_rust2::decompress_with_extract_fn(f, dst, |e, rd, dest| {
                 if e.name() == entry {
-                    sevenz_rust2::default_entry_extract_fn(e, rd, dest)
+                    // el tamaño declarado ya se comprobó, pero se limita también lo que se escribe
+                    sevenz_capped(e, rd, dest, max).map(|_| true)
                 } else {
                     Ok(true)
                 }
@@ -383,21 +453,32 @@ fn extract_inner(src: &Path, dst: &Path, p: &Progress, ctx: &egui::Context, pass
             #[cfg_attr(not(unix), allow(unused_mut, unused_variables))]
             let mut modes: Vec<(std::path::PathBuf, u32)> = Vec::new();
             let mut n = 0u32;
+            // última carpeta comprobada (las entradas suelen venir agrupadas por carpeta)
+            let mut checked: Option<std::path::PathBuf> = None;
             for e in ar.entries().map_err(|e| e.to_string())? {
                 let mut e = e.map_err(|e| e.to_string())?;
                 let rel = e.path().map_err(|e| e.to_string())?.into_owned();
                 let shown = rel.to_string_lossy().into_owned();
                 let Some(out) = tar_dest(dst, &rel) else { continue };
                 let kind = e.header().entry_type();
+                // enlaces duros (su origen puede ser cualquier archivo ya extraído o no), dispositivos y FIFO no se extraen
+                if kind.is_hard_link() || kind.is_block_special() || kind.is_character_special() || kind.is_fifo() {
+                    note_unsupported(p, &shown);
+                    continue;
+                }
+                // la carpeta que la contiene se crea comprobando cada nivel antes de crear el siguiente
+                if out != dst
+                    && let Some(par) = out.parent().filter(|q| checked.as_deref() != Some(*q))
+                {
+                    let prel = par.strip_prefix(dst).unwrap_or(Path::new(""));
+                    if !mkdirs_inside(&root, dst, prel).map_err(|e| format!("{shown}: {e}"))? {
+                        note_outside(p, &shown);
+                        continue;
+                    }
+                    checked = Some(par.to_path_buf());
+                }
                 if kind.is_dir() {
                     if out != dst {
-                        if let Some(par) = out.parent() {
-                            fs::create_dir_all(par).map_err(|e| format!("{shown}: {e}"))?;
-                            if !inside(&root, par) {
-                                note_outside(p, &shown);
-                                continue;
-                            }
-                        }
                         if let Err(err) = fs::create_dir(&out) {
                             if !fs::symlink_metadata(&out).is_ok_and(|m| m.v_is_dir()) {
                                 return Err(format!("{shown}: {err}"));
@@ -410,7 +491,8 @@ fn extract_inner(src: &Path, dst: &Path, p: &Progress, ctx: &egui::Context, pass
                 } else {
                     if kind.is_symlink() {
                         let target = e.link_name().ok().flatten().map(|t| t.into_owned()).unwrap_or_default();
-                        let par = out.parent().map(|q| fs::canonicalize(q).unwrap_or_else(|_| q.to_path_buf())).unwrap_or_default();
+                        // la carpeta ya existe (se creó arriba): si no se puede resolver, se descarta
+                        let par = out.parent().and_then(|q| fs::canonicalize(q).ok()).unwrap_or_default();
                         if !link_ok(&root, &par, &target) {
                             note_outside(p, &shown);
                             continue;
@@ -440,6 +522,7 @@ fn extract_inner(src: &Path, dst: &Path, p: &Progress, ctx: &egui::Context, pass
             #[cfg(not(target_arch = "wasm32"))]
             {
             sevenz_header_ok(src)?;
+            let root = fs::canonicalize(dst).map_err(|e| e.to_string())?;
             let mut total = 0u64;
             let r = Counting { inner: BufReader::new(open()?), p };
             sevenz_rust2::decompress_with_extract_fn_and_password(r, dst, sevenz_rust2::Password::from(pass.unwrap_or("")), |entry, rd, dest| {
@@ -450,11 +533,20 @@ fn extract_inner(src: &Path, dst: &Path, p: &Progress, ctx: &egui::Context, pass
                 if !safe(Path::new(entry.name())) {
                     return Ok(true);
                 }
-                total = total.saturating_add(entry.size());
-                if total > MAX_EXPANDED {
+                if total.saturating_add(entry.size()) > MAX_EXPANDED {
                     return Err(sevenz_rust2::Error::Other(crate::i18n::t("el contenido descomprimido supera el límite permitido").into()));
                 }
-                sevenz_rust2::default_entry_extract_fn(entry, rd, dest)
+                // las carpetas intermedias, comprobadas antes de crearlas
+                if let Some(par) = Path::new(entry.name()).parent()
+                    && !mkdirs_inside(&root, dst, par).map_err(|e| sevenz_rust2::Error::Other(e.to_string().into()))?
+                {
+                    note_outside(p, entry.name());
+                    return Ok(true);
+                }
+                // el tamaño declarado puede mentir: se cuenta (y se limita) lo que realmente se escribe
+                let n = sevenz_capped(entry, rd, dest, MAX_EXPANDED.saturating_sub(total))?;
+                total = total.saturating_add(n);
+                Ok(true)
             })
             .map_err(|e| match e {
                 sevenz_rust2::Error::PasswordRequired => if pass.is_some() { BAD_PASS.to_string() } else { NEED_PASS.to_string() },
@@ -473,6 +565,7 @@ fn extract_inner(src: &Path, dst: &Path, p: &Progress, ctx: &egui::Context, pass
             let pw = pass.unwrap_or("");
             let arch = if pass.is_some() { unrar::Archive::with_password(src, pw) } else { unrar::Archive::new(src) };
             let mut cur = arch.open_for_processing().map_err(|e| pw_msg(e.to_string(), pass.is_some()))?;
+            let root = fs::canonicalize(dst).map_err(|e| e.to_string())?;
             let mut done = 0u64;
             loop {
                 if p.cancelled() {
@@ -483,15 +576,30 @@ fn extract_inner(src: &Path, dst: &Path, p: &Progress, ctx: &egui::Context, pass
                 if e.is_encrypted() && pass.is_none() {
                     return Err(NEED_PASS.into());
                 }
-                let ok = safe(&e.filename);
+                let mut ok = safe(&e.filename);
                 done = done.saturating_add(e.unpacked_size);
                 if done > MAX_EXPANDED {
                     return Err(crate::i18n::t("el contenido descomprimido supera el límite permitido").into());
                 }
+                // carpetas (la de la entrada o la que la contiene) creadas nivel a nivel sin salir de `dst`
+                let (name, declared) = (e.filename.clone(), e.unpacked_size);
+                let dir_rel = if e.is_directory() { Some(name.as_path()) } else { name.parent() };
+                if ok
+                    && (e.is_file() || e.is_directory())
+                    && let Some(d) = dir_rel
+                    && !mkdirs_inside(&root, dst, d).unwrap_or(false)
+                {
+                    note_outside(p, &name.to_string_lossy());
+                    ok = false;
+                }
                 cur = if ok && e.is_file() {
-                    h.extract_with_base(dst).map_err(|e| pw_msg(e.to_string(), pass.is_some()))?
+                    let next = h.extract_with_base(dst).map_err(|e| pw_msg(e.to_string(), pass.is_some()))?;
+                    // unrar no escribe más de lo declarado; por si acaso, se comprueba lo escrito
+                    if fs::symlink_metadata(dst.join(&name)).is_ok_and(|m| m.len() > declared) {
+                        return Err(crate::i18n::t("el contenido descomprimido supera el límite permitido").into());
+                    }
+                    next
                 } else if ok && e.is_directory() {
-                    let _ = fs::create_dir_all(dst.join(&e.filename));
                     h.skip().map_err(|e| e.to_string())?
                 } else {
                     h.skip().map_err(|e| e.to_string())?
@@ -823,6 +931,53 @@ mod hostile_tests {
         }
         #[cfg(unix)]
         assert_eq!(fs::read_link(out.join("good")).unwrap(), Path::new("ok.txt"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn safe_names() {
+        for ok in ["a.txt", "sub/b.txt", "./a", "dir\\file", "a..b", "..a"] {
+            assert!(safe(Path::new(ok)), "{ok:?}");
+        }
+        for bad in ["../x", "..\\x", "a\\..\\..\\x", "a/..\\b", "a\\..", "/etc/x", "\\x", "\\\\host\\x", "C:\\x", "c:x", "a\0b", "sub/\0"] {
+            assert!(!safe(Path::new(bad)), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn tar_hardlinks_and_devices_skipped() {
+        let d = tmp("hlink");
+        let tp = d.join("h.tar");
+        {
+            let mut b = tar::Builder::new(File::create(&tp).unwrap());
+            let mut h = tar::Header::new_gnu();
+            h.set_path("ok.txt").unwrap();
+            h.set_size(1);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append(&h, &b"x"[..]).unwrap();
+            for (name, kind) in [("hl", tar::EntryType::Link), ("fifo", tar::EntryType::Fifo), ("chr", tar::EntryType::Char)] {
+                let mut h = tar::Header::new_gnu();
+                h.set_path(name).unwrap();
+                h.set_size(0);
+                h.set_mode(0o644);
+                h.set_entry_type(kind);
+                if kind == tar::EntryType::Link {
+                    h.set_link_name("ok.txt").unwrap();
+                }
+                h.set_cksum();
+                b.append(&h, std::io::empty()).unwrap();
+            }
+            b.finish().unwrap();
+        }
+        let out = d.join("out");
+        let p = Progress::default();
+        extract_all(&tp, &out, &p, &egui::Context::default(), None).unwrap();
+        assert!(out.join("ok.txt").is_file());
+        for n in ["hl", "fifo", "chr"] {
+            assert!(fs::symlink_metadata(out.join(n)).is_err(), "{n}");
+        }
+        assert_eq!(p.errors.lock().unwrap().len(), 3);
         let _ = fs::remove_dir_all(&d);
     }
 

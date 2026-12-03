@@ -52,7 +52,7 @@ impl<R: Read + Seek> Tiff<R> {
     }
 
     fn read_at(&mut self, off: u64, n: usize) -> Option<Vec<u8>> {
-        self.r.seek(SeekFrom::Start(self.base + off)).ok()?;
+        self.r.seek(SeekFrom::Start(self.base.checked_add(off)?)).ok()?;
         let mut v = vec![0u8; n];
         self.r.read_exact(&mut v).ok()?;
         Some(v)

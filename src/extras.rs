@@ -169,7 +169,14 @@ fn launch_registry_cmd(line: &str, path: &Path) -> Result<(), String> {
             None => (line.to_string(), String::new()),
         }
     };
-    let q = format!("\"{}\"", path.display());
+    // reglas de comillas de Windows (CRT): una `"` no puede ir en una ruta y las `\` justo antes de
+    // la comilla de cierre se duplican («"C:\"» haría de `\"` una comilla escapada)
+    let s = path.display().to_string();
+    if s.contains('"') {
+        return Err(crate::i18n::t("ruta no válida").into());
+    }
+    let trail = s.len() - s.trim_end_matches('\\').len();
+    let q = format!("\"{s}{}\"", "\\".repeat(trail));
     // si el comando ya entrecomilla «%1», no se duplican las comillas
     // una sola pasada: la ruta ya insertada no se vuelve a interpretar (un nombre con «%L» inyectaría argumentos)
     let mut args = String::with_capacity(rest.len() + q.len());

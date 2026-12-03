@@ -279,7 +279,7 @@ fn uri_to_gvfs(uri: &str) -> Option<PathBuf> {
 #[cfg(target_os = "linux")]
 fn gio_local_path(uri: &str) -> Option<PathBuf> {
     let o = std::process::Command::new("timeout")
-        .args(["4", "gio", "info", "-a", "standard::name", uri])
+        .args(["4", "gio", "info", "-a", "standard::name", "--", uri])
         .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
         .output()
@@ -922,8 +922,15 @@ impl App {
             let p2 = path.clone();
             self.spawn_io(
                 move || -> Result<(), String> {
+                    // `--` / ruta absoluta: una ruta que empiece por `-` no puede tomarse por una opción
                     #[cfg(target_os = "linux")]
-                    let o = std::process::Command::new("timeout").arg("60").args(["gio", "mount", "-e"]).arg(&p2).stdin(std::process::Stdio::null()).output();
+                    let o = std::process::Command::new("timeout").arg("60").args(["gio", "mount", "-e", "--"]).arg(&p2).stdin(std::process::Stdio::null()).output();
+                    #[cfg(target_os = "macos")]
+                    {
+                        if !p2.is_absolute() {
+                            return Err(crate::i18n::t("ruta no válida").into());
+                        }
+                    }
                     #[cfg(target_os = "macos")]
                     let o = std::process::Command::new("diskutil").arg("eject").arg(&p2).stdin(std::process::Stdio::null()).output();
                     let o = o.map_err(|e| e.to_string())?;
@@ -975,7 +982,7 @@ impl App {
                 };
                 let p = p2.as_os_str();
                 if is_gvfs {
-                    let r = run("gio", &[std::ffi::OsStr::new("mount"), std::ffi::OsStr::new("-u"), p]);
+                    let r = run("gio", &[std::ffi::OsStr::new("mount"), std::ffi::OsStr::new("-u"), std::ffi::OsStr::new("--"), p]);
                     if r.is_ok() {
                         return r;
                     }
@@ -988,10 +995,10 @@ impl App {
                         "dav" | "davs" => format!("{}://{}/", if get("ssl").as_deref() == Some("true") { "davs" } else { "dav" }, get("host").unwrap_or_default()),
                         other => format!("{other}://{}/", get("host").unwrap_or_default()),
                     };
-                    return run("gio", &[std::ffi::OsStr::new("mount"), std::ffi::OsStr::new("-u"), std::ffi::OsStr::new(&uri)]).or(r);
+                    return run("gio", &[std::ffi::OsStr::new("mount"), std::ffi::OsStr::new("-u"), std::ffi::OsStr::new("--"), std::ffi::OsStr::new(&uri)]).or(r);
                 }
                 // montaje del sistema: gio (udisks), luego fusermount y umount
-                run("gio", &[std::ffi::OsStr::new("mount"), std::ffi::OsStr::new("-u"), p])
+                run("gio", &[std::ffi::OsStr::new("mount"), std::ffi::OsStr::new("-u"), std::ffi::OsStr::new("--"), p])
                     .or_else(|_| run("fusermount", &[std::ffi::OsStr::new("-u"), p]))
                     .or_else(|_| run("umount", &[p]))
             },

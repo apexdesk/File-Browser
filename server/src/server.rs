@@ -190,8 +190,17 @@ impl Ctx {
         let Ok(mut m) = self.limiter.lock() else { return };
         if m.len() > 4096 {
             m.retain(|_, (_, t)| t.elapsed() < FAIL_WINDOW);
+            // Tabla llena de IPs recientes: se sueltan primero las que aún no están bloqueadas (las que
+            // crea quien inunda la tabla) y, si no basta, las más antiguas. Nunca todas de golpe: eso
+            // levantaría los bloqueos vigentes.
             if m.len() > 4096 {
-                m.clear();
+                m.retain(|_, (n, _)| *n >= FAIL_LIMIT);
+            }
+            if m.len() > 4096 {
+                let mut ts: Vec<Instant> = m.values().map(|(_, t)| *t).collect();
+                ts.sort_unstable();
+                let cut = ts[m.len() - 4096];
+                m.retain(|_, (_, t)| *t >= cut);
             }
         }
         let e = m.entry(ip).or_insert((0, Instant::now()));
@@ -216,7 +225,7 @@ fn ip_key(ip: IpAddr) -> IpAddr {
 }
 
 /// Abre sin seguir un enlace en el último componente (cierra la ventana de carrera entre comprobar y abrir).
-fn open_nofollow(p: &Path) -> io::Result<File> {
+pub(crate) fn open_nofollow(p: &Path) -> io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -248,13 +257,17 @@ fn open_nofollow(p: &Path) -> io::Result<File> {
     }
 }
 
+/// Compara un secreto sin que el tiempo diga dónde difiere ni cuánto coincide: se comparan resúmenes de
+/// tamaño fijo con una clave aleatoria del proceso (`RandomState`), que quien pregunta no conoce, así que
+/// no puede ir acercando el suyo. Solo si coinciden (en la práctica, si son iguales) se compara el texto.
+/// El tiempo de resumir depende de la longitud, pero en ns por cada 8 bytes: no se distingue por la red.
 pub fn ct_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    let mut d = (a.len() ^ b.len()) as u32;
-    for i in 0..a.len().max(b.len()) {
-        d |= u32::from(a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0));
-    }
-    d == 0
+    use std::hash::BuildHasher;
+    static KEY: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
+    let k = KEY.get_or_init(std::hash::RandomState::new);
+    let (ha, hb) = (k.hash_one(a.as_bytes()), k.hash_one(b.as_bytes()));
+    // `black_box`: que el compilador no adelante la comparación byte a byte
+    std::hint::black_box(ha ^ hb) == 0 && a == b
 }
 
 struct Guard {
@@ -284,12 +297,20 @@ pub fn serve(listener: TcpListener, ctx: Arc<Ctx>, max_conn: usize) {
         let ip = s.peer_addr().ok().map(|a| a.ip());
         // lleno: se desaloja una conexión sin autenticar que lleve un rato (su hilo sale enseguida; mientras
         // tanto se pasa del tope por como mucho las desalojadas)
+        // Primero el tope por IP: quien ya tiene todos los suyos no llega a desalojar a nadie.
         let full = active.fetch_add(1, Ordering::SeqCst) >= max_conn;
-        if (full && !ctx.evict_stale()) || !ctx.enter(ip) {
-            // `enter` solo reserva cuando devuelve true, así que aquí basta con soltar el hueco global
+        let ok = ctx.enter(ip);
+        if !ok || (full && !ctx.evict_stale()) {
+            if ok {
+                ctx.leave(ip);
+            }
             active.fetch_sub(1, Ordering::SeqCst);
-            let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
-            let _ = http::error(&mut s, 503, false);
+            // El 503 se intenta sin esperar (socket no bloqueante: lo que no quepa en el búfer del
+            // núcleo se pierde) para que un cliente que no lee no frene el bucle de aceptación. Con
+            // `--tls` no se manda nada: un 503 en claro no es una respuesta TLS válida.
+            if ctx.tls.is_none() && s.set_nonblocking(true).is_ok() {
+                let _ = http::error(&mut s, 503, false);
+            }
             continue;
         }
         let id = ctx.next_conn.fetch_add(1, Ordering::Relaxed);
@@ -395,7 +416,9 @@ fn route(s: &mut Stream, ctx: &Ctx, req: &Req, ip: Option<IpAddr>, conn: u64) ->
                 return http::error_h(s, 401, req.head, &h);
             }
             if !session && let Some(id) = ctx.new_session() {
-                let secure = if ctx.tls.is_some() { "; Secure" } else { "" };
+                // `Secure` también detrás de un intermediario que termina TLS (`--proxy` y
+                // `X-Forwarded-Proto: https`); si un cliente la manda por su cuenta, solo se endurece su cookie
+                let secure = if ctx.tls.is_some() || (ctx.proxy && req.fwd_https) { "; Secure" } else { "" };
                 http::add_extra("Set-Cookie", format!("{SESSION_COOKIE}={id}; Path=/s/{tok}/; HttpOnly; SameSite=Lax{secure}"));
             }
         }

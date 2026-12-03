@@ -312,7 +312,15 @@ fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     let wb = br#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
     let rels = br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
     let xlsx = zip(&[("xl/workbook.xml", wb), ("xl/_rels/workbook.xml.rels", rels), ("xl/worksheets/sheet1.xml", sheet), ("xl/styles.xml", styles)]);
-    vec![("pdf", p), ("rtf", rtf), ("docx", docx), ("xlsx", xlsx)]
+    // OpenDocument, como los paquetes de las pruebas de `odf`.
+    let odf = |kind: &str, body: &str| {
+        let content = format!(r#"<office:document-content><office:automatic-styles><style:style style:name="P1" style:family="paragraph"><style:paragraph-properties fo:margin-left="1cm"/><style:text-properties fo:font-size="14pt" fo:font-weight="bold"/></style:style><text:list-style style:name="L1"><text:list-level-style-number text:level="1" style:num-format="a"/></text:list-style></office:automatic-styles><office:body>{body}</office:body></office:document-content>"#);
+        zip(&[("mimetype", format!("application/vnd.oasis.opendocument.{kind}").as_bytes()), ("content.xml", content.as_bytes())])
+    };
+    let odt = odf("text", r#"<office:text><text:p text:style-name="P1">Hello <text:span>world</text:span></text:p><text:list text:style-name="L1"><text:list-item text:start-value="3"><text:p>a</text:p></text:list-item></text:list><table:table><table:table-column table:number-columns-repeated="2"/><table:table-row><table:table-cell table:number-columns-spanned="2"><text:p>x</text:p></table:table-cell></table:table-row></table:table></office:text>"#);
+    let ods = odf("spreadsheet", r#"<office:spreadsheet><table:table table:name="S"><table:table-column table:number-columns-repeated="3"/><table:table-row table:number-rows-repeated="2"><table:table-cell office:value-type="float" office:value="1e10"/><table:table-cell office:value-type="string" table:number-columns-repeated="2"><text:p>x</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell table:number-columns-spanned="2" table:number-rows-spanned="2" office:value-type="percentage" office:value="-1"/></table:table-row></table:table></office:spreadsheet>"#);
+    let doc = crate::doc::test_file(b"Hello world\r\x13PAGE\x14 1\x15\r", &[]);
+    vec![("pdf", p), ("rtf", rtf), ("docx", docx), ("xlsx", xlsx), ("odt", odt), ("ods", ods), ("doc", doc)]
 }
 
 /// Mutated files, `APEX_FUZZ_ITERS` of each kind (default 20000): none may

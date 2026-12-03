@@ -39,6 +39,8 @@ pub struct Req {
     pub lang: Lang,
     /// Última dirección de `X-Forwarded-For` (solo cuenta con `--proxy` y si la conexión llega del propio equipo).
     pub fwd: Option<String>,
+    /// `X-Forwarded-Proto: https` (el intermediario terminó TLS); con `--proxy`, la cookie lleva `Secure`.
+    pub fwd_https: bool,
 }
 
 /// Idiomas de las páginas del servidor: español (por defecto) o inglés.
@@ -149,7 +151,7 @@ pub fn parse(head: &[u8]) -> Result<Req, u16> {
         return Err(400);
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let mut req = Req { method, head: head_only, path: path.to_string(), query: query.to_string(), range: None, inm: None, auth: None, cookie: None, content_length: 0, has_length: false, origin: None, host: None, xfb: false, leftover: Vec::new(), lang: Lang::Es, fwd: None };
+    let mut req = Req { method, head: head_only, path: path.to_string(), query: query.to_string(), range: None, inm: None, auth: None, cookie: None, content_length: 0, has_length: false, origin: None, host: None, xfb: false, leftover: Vec::new(), lang: Lang::Es, fwd: None, fwd_https: false };
     let mut n = 0;
     let mut seen = std::collections::HashSet::new();
     for l in lines {
@@ -162,10 +164,11 @@ pub fn parse(head: &[u8]) -> Result<Req, u16> {
             return Err(400);
         }
         let (k, v) = l.split_once(':').ok_or(400u16)?;
-        if k.is_empty() || k.contains([' ', '\t']) {
+        // nombre: solo `tchar` (RFC 9110); valor: sin el espacio opcional (SP/HTAB), no otros espacios Unicode
+        if k.is_empty() || !k.bytes().all(is_tchar) {
             return Err(400);
         }
-        let v = v.trim();
+        let v = v.trim_matches([' ', '\t']);
         let key = k.to_ascii_lowercase();
         // una cabecera que decide algo no puede repetirse: dos lecturas distintas serían una puerta a la ambigüedad
         if matches!(key.as_str(), "content-length" | "host" | "origin" | "x-fb" | "authorization" | "range" | "if-none-match") && !seen.insert(key.clone()) {
@@ -201,11 +204,17 @@ pub fn parse(head: &[u8]) -> Result<Req, u16> {
             "x-fb" => req.xfb = v == "1",
             "accept-language" => req.lang = pick_lang(v),
             // puede repetirse: cuenta la última dirección (la que puso el intermediario más cercano)
-            "x-forwarded-for" => req.fwd = v.rsplit(',').next().map(|a| a.trim().to_string()).filter(|a| !a.is_empty()),
+            "x-forwarded-proto" => req.fwd_https = v.rsplit(',').next().is_some_and(|p| p.trim_matches([' ', '\t']).eq_ignore_ascii_case("https")),
+            "x-forwarded-for" => req.fwd = v.rsplit(',').next().map(|a| a.trim_matches([' ', '\t']).to_string()).filter(|a| !a.is_empty()),
             _ => {}
         }
     }
     Ok(req)
+}
+
+/// Carácter válido en un nombre de cabecera (`tchar` de RFC 9110).
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
 pub fn reason(code: u16) -> &'static str {
@@ -403,6 +412,8 @@ mod tests {
         assert_eq!(req("GET / HTTP/1.1\r\n folded: x").err(), Some(400));
         assert_eq!(req("GET / HTTP/1.1\r\nsin-dos-puntos").err(), Some(400));
         assert_eq!(req("GET / HTTP/1.1\r\nTransfer-Encoding : chunked").err(), Some(400));
+        assert_eq!(req("GET / HTTP/1.1\r\nX(A): 1").err(), Some(400));
+        assert_eq!(req("GET / HTTP/1.1\r\nHost: \u{a0}a\u{a0}").map(|r| r.host).ok(), Some(Some("\u{a0}a\u{a0}".into())));
     }
 
     #[test]
@@ -433,6 +444,8 @@ mod tests {
         assert_eq!(req("GET / HTTP/1.1\r\nAccept-Language: en").map(|r| r.lang).ok(), Some(Lang::En));
         let r = req("GET / HTTP/1.1\r\nX-Forwarded-For: 1.2.3.4, 10.0.0.1\r\nX-Forwarded-For: 5.6.7.8").unwrap();
         assert_eq!(r.fwd.as_deref(), Some("5.6.7.8"));
+        assert!(req("GET / HTTP/1.1\r\nX-Forwarded-Proto: HTTPS").unwrap().fwd_https);
+        assert!(!req("GET / HTTP/1.1\r\nX-Forwarded-Proto: https, http").unwrap().fwd_https);
         // página de error en el idioma pedido, sin él en los dos
         clear_extra();
         assert!(error_page(429).contains("espera un minuto") && error_page(429).contains("wait a minute"));

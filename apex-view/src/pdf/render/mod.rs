@@ -77,7 +77,7 @@ pub struct Document {
 }
 
 impl Document {
-    pub fn open(data: Arc<[u8]>, password: Option<&str>) -> Result<Document, super::Fail> {
+    pub fn open(data: Arc<[u8]>, password: Option<&str>, max_pages: usize) -> Result<Document, super::Fail> {
         // SAFETY: the bytes live in `data`'s heap allocation, which never
         // moves while the `Arc` is alive. The document keeps that `Arc` in
         // `_data`, declared after `file` and `pages` so it drops after
@@ -86,7 +86,8 @@ impl Document {
         // out with a lifetime longer than `&self`).
         let bytes: &'static [u8] = unsafe { &*(&*data as *const [u8]) };
         let file = PdfFile::open(bytes, password)?;
-        let pages = file.pages();
+        let mut pages = file.pages();
+        pages.truncate(max_pages.max(1));
         let ocg_off = ocg_off(&file);
         Ok(Document { file, pages, ocg_off, shared: Shared::default(), _data: data })
     }
@@ -223,6 +224,7 @@ fn render_page(f: &PdfFile, p: &PageRef, width: u32, fallback: Fallback, off: &H
     // The page onto the whole pixels, as pdfium maps it.
     let base = Affine::scale_non_uniform(scale, height as f64 / ph) * m0;
     let mut r = R::new(f, width as u16, height as u16, fallback, cancel);
+    r.max_image_pixels = usize::try_from(limits.max_image_pixels).unwrap_or(usize::MAX);
     r.ocg_off = off.clone();
     // Images were shrunk for the width drawn: kept while it stays.
     if shared.images_width != width || shared.images_bytes > IMAGE_CACHE {
@@ -351,6 +353,8 @@ struct Type3 {
 
 struct R<'a, 'f> {
     f: &'a PdfFile<'f>,
+    /// Los píxeles que puede tener una imagen (los de [`crate::Limits`]).
+    max_image_pixels: usize,
     ctx: RenderContext,
     resources: Resources,
     /// Layers (false) and clip paths (true) pushed, not yet popped.
@@ -540,7 +544,7 @@ impl<'a, 'f> R<'a, 'f> {
     fn new(f: &'a PdfFile<'f>, width: u16, height: u16, fallback: Fallback<'a>, cancel: &'a dyn Fn() -> bool) -> Self {
         let decode_before = f.set_decode_budget(Some(DECODE_BUDGET));
         let func_before = color::set_func_budget(FUNC_BUDGET);
-        R { decode_before, func_before, marked_off: 0, f, ctx: RenderContext::new_with(width, height, settings(threads())), resources: Resources::new(), layers: Vec::new(), width, height, fonts: HashMap::new(), images: HashMap::new(), nesting: Vec::new(), ops: 0, pixels: PIXEL_BUDGET, dashes: DASH_BUDGET, glyph_elems: GLYPH_BUDGET, fallback, cancel, cancelled: false, ocg_off: HashSet::new(), marked: Vec::new(), glyph: false, page_base: Affine::IDENTITY, cells: 0, shadings: HashMap::new(), spaces: HashMap::new(), inline_spaces: HashMap::new(), inline_loads: 0, streams: HashMap::new(), stream_bytes: 0, masks: HashMap::new() }
+        R { decode_before, func_before, marked_off: 0, f, max_image_pixels: usize::MAX, ctx: RenderContext::new_with(width, height, settings(threads())), resources: Resources::new(), layers: Vec::new(), width, height, fonts: HashMap::new(), images: HashMap::new(), nesting: Vec::new(), ops: 0, pixels: PIXEL_BUDGET, dashes: DASH_BUDGET, glyph_elems: GLYPH_BUDGET, fallback, cancel, cancelled: false, ocg_off: HashSet::new(), marked: Vec::new(), glyph: false, page_base: Affine::IDENTITY, cells: 0, shadings: HashMap::new(), spaces: HashMap::new(), inline_spaces: HashMap::new(), inline_loads: 0, streams: HashMap::new(), stream_bytes: 0, masks: HashMap::new() }
     }
 
     /// The resource dictionary of `kind` in `res`. Copying it costs as
@@ -1523,7 +1527,7 @@ impl<'a, 'f> R<'a, 'f> {
         }
         self.pixels -= px as usize;
         let fill = [(fill[0] * 255.0).round() as u8, (fill[1] * 255.0).round() as u8, (fill[2] * 255.0).round() as u8, 255];
-        let img = images::decode(f, d, raw, fill, res, (dw, dh))?;
+        let img = images::decode(f, d, raw, fill, res, (dw, dh), self.max_image_pixels)?;
         let (mut w, mut h, mut data) = (img.w, img.h, img.data);
         // Box filter down to about the size drawn (bicubic does the rest).
         let fx = ((w as f64 / dw.max(1.0)).floor() as usize).max(1);

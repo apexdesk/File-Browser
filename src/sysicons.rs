@@ -661,7 +661,9 @@ mod win {
             let mut out = None;
             if ii.color != 0 && GetObjectW(ii.color, std::mem::size_of::<Bitmap>() as i32, &mut bm) != 0 && bm.w > 0 && bm.h > 0 {
                 let (w, h) = (bm.w as usize, bm.h as usize);
-                let mut buf = vec![0u8; w * h * 4];
+                // medidas absurdas (o un desbordamiento de w*h*4) no reservan nada: se queda sin icono
+                let len = w.checked_mul(h).and_then(|n| n.checked_mul(4)).filter(|&n| n <= 64 << 20).unwrap_or(0);
+                let mut buf = vec![0u8; len];
                 let mut bi = BitmapInfoHeader {
                     size: std::mem::size_of::<BitmapInfoHeader>() as u32,
                     w: w as i32,
@@ -675,9 +677,14 @@ mod win {
                     used: 0,
                     important: 0,
                 };
-                let dc = CreateCompatibleDC(0);
-                let n = GetDIBits(dc, ii.color, 0, h as u32, buf.as_mut_ptr() as *mut c_void, &mut bi, 0);
-                DeleteDC(dc);
+                let dc = if len != 0 { CreateCompatibleDC(0) } else { 0 };
+                let n = if dc != 0 {
+                    let n = GetDIBits(dc, ii.color, 0, h as u32, buf.as_mut_ptr() as *mut c_void, &mut bi, 0);
+                    DeleteDC(dc);
+                    n
+                } else {
+                    0
+                };
                 if n != 0 {
                     let opaque_missing = buf.chunks_exact(4).all(|p| p[3] == 0);
                     for p in buf.chunks_exact_mut(4) {

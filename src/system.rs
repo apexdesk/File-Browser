@@ -765,10 +765,10 @@ mod mac_open {
         let p = PathBuf::from(unsafe { CStr::from_ptr(c) }.to_string_lossy().into_owned());
         match STATE.get() {
             Some((q, wake)) => {
-                q.lock().unwrap().push(p);
+                q.lock().unwrap_or_else(|e| e.into_inner()).push(p);
                 wake();
             }
-            None => PENDING.lock().unwrap().push(p),
+            None => PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(p),
         }
     }
 
@@ -816,7 +816,7 @@ mod mac_open {
     }
 
     pub fn take_pending() -> Vec<PathBuf> {
-        std::mem::take(&mut *PENDING.lock().unwrap())
+        std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     pub fn connect(inbox: Inbox, wake: Box<dyn Fn() + Send + Sync>) {
@@ -827,7 +827,7 @@ mod mac_open {
         let late = take_pending();
         if !late.is_empty() {
             if let Some((q, wake)) = STATE.get() {
-                q.lock().unwrap().extend(late);
+                q.lock().unwrap_or_else(|e| e.into_inner()).extend(late);
                 wake();
             }
         }

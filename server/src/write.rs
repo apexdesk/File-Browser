@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 
 /// Plazo para cada lectura del cuerpo: un envío que se queda parado se corta.
 const BODY_STALL: Duration = Duration::from_secs(30);
+/// Ritmo mínimo medio de un cuerpo (tras los primeros `BODY_STALL`): quien manda un byte cada 29 s no
+/// retiene un hueco de conexión indefinidamente. 1 KiB/s es muy poco incluso para un móvil con mala señal.
+const BODY_MIN_RATE: u64 = 1024;
 
 /// Fallo de una escritura: código HTTP y motivo para el cliente (vacío: el genérico del código).
 #[derive(Debug, PartialEq, Eq)]
@@ -69,6 +72,7 @@ fn status_of(e: &io::Error) -> u16 {
         io::ErrorKind::PermissionDenied => 403,
         io::ErrorKind::InvalidInput | io::ErrorKind::InvalidFilename => 400,
         io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => 507,
+        io::ErrorKind::FileTooLarge => 413,
         _ => 500,
     }
 }
@@ -84,18 +88,26 @@ fn is_own_temp(name: &str) -> bool {
 /// Temporales que este proceso tiene a medias (subidas y copias en curso).
 static LIVE_TEMPS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// Nombre temporal nuevo en `dir`, apuntado para poder borrarlo si el proceso termina a medias.
-fn new_temp(dir: &Path) -> PathBuf {
-    let p = dir.join(format!("{TMP_PREFIX}{}", rand_hex()));
-    if let Ok(mut v) = LIVE_TEMPS.lock() {
-        v.push(p.clone());
-    }
-    p
+/// Temporal de una subida o copia: `path` para usarlo (dentro de la carpeta fijada) y `canon`, su ruta
+/// canónica, que es la que se apunta para borrarlo al salir (el descriptor de la carpeta ya no existirá).
+struct Temp {
+    path: PathBuf,
+    canon: PathBuf,
 }
 
-fn forget_temp(p: &Path) {
+/// Nombre temporal nuevo en `dir`, apuntado para poder borrarlo si el proceso termina a medias.
+fn new_temp(dir: &Pinned) -> io::Result<Temp> {
+    let name = format!("{TMP_PREFIX}{}", rand_hex()?);
+    let t = Temp { path: dir.join(&name), canon: dir.canon.join(&name) };
     if let Ok(mut v) = LIVE_TEMPS.lock() {
-        v.retain(|x| x != p);
+        v.push(t.canon.clone());
+    }
+    Ok(t)
+}
+
+fn forget_temp(t: &Temp) {
+    if let Ok(mut v) = LIVE_TEMPS.lock() {
+        v.retain(|x| x != &t.canon);
     }
 }
 
@@ -134,14 +146,89 @@ pub fn sweep_temp(roots: &[Root]) {
     }
 }
 
-fn rand_hex() -> String {
+/// 16 cifras hexadecimales aleatorias. Sin fuente de aleatoriedad, error: un nombre fijo chocaría.
+fn rand_hex() -> io::Result<String> {
     let mut b = [0u8; 8];
-    let _ = getrandom::fill(&mut b);
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    getrandom::fill(&mut b).map_err(|_| io::Error::other("getrandom"))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// Carpeta contenedora fijada para una operación (ver `pin`). Se usa como `Path` (`Deref`).
+struct Pinned {
+    /// Ruta canónica comprobada.
+    canon: PathBuf,
+    /// Ruta por la que se opera: en Linux, la del descriptor (`/proc/self/fd/N`); si no, la canónica.
+    path: PathBuf,
+    /// Descriptor de la carpeta; debe vivir mientras se use `path`.
+    #[cfg(target_os = "linux")]
+    _fd: Option<std::os::fd::OwnedFd>,
+}
+
+impl std::ops::Deref for Pinned {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Fija la carpeta canónica `canon` (dentro de `root`) para operar en ella.
+///
+/// Entre comprobar una ruta y usarla, alguien con escritura podría cambiar una carpeta intermedia por
+/// otra que contenga un enlace hacia fuera; abrir por ruta lo seguiría. En Linux se abre la carpeta
+/// componente a componente desde la raíz, sin seguir enlaces (`openat` con `O_NOFOLLOW`), y después se
+/// opera a través de su descriptor (`/proc/self/fd/N/<nombre>`): los cambios posteriores de nombres por
+/// encima ya no la mueven a otro sitio. Sin `/proc`, y en los demás Unix, se vuelve a canonicalizar justo
+/// antes de operar (estrecha la ventana, no la cierra). En Windows se opera por la ruta canónica.
+fn pin(root: &Root, canon: PathBuf) -> Result<Pinned, Fail> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        let rel = canon.strip_prefix(&root.path).map_err(|_| Fail(404, ""))?;
+        let open = |dir: libc::c_int, name: &std::ffi::OsStr, nofollow: bool| -> io::Result<OwnedFd> {
+            let c = std::ffi::CString::new(name.as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            let fl = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC | if nofollow { libc::O_NOFOLLOW } else { 0 };
+            // SAFETY: cadena C válida durante la llamada; el descriptor devuelto pasa a ser nuestro
+            let fd = unsafe { libc::openat(dir, c.as_ptr(), fl) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: descriptor recién abierto y de nadie más
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        };
+        // la raíz se abre por su ruta (canónica, fijada al arrancar); de ahí abajo, ningún enlace
+        let mut fd = open(libc::AT_FDCWD, root.path.as_os_str(), false).map_err(|_| Fail(404, ""))?;
+        for c in rel.components() {
+            // un enlace (o algo que no sea carpeta) donde se comprobó una carpeta: ENOTDIR/ELOOP
+            fd = open(fd.as_raw_fd(), c.as_os_str(), true).map_err(|_| Fail(404, ""))?;
+        }
+        let path = PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
+        if path.is_dir() {
+            return Ok(Pinned { canon, path, _fd: Some(fd) });
+        }
+        reverify(&canon)?;
+        Ok(Pinned { path: canon.clone(), canon, _fd: None })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = root;
+        #[cfg(unix)]
+        reverify(&canon)?;
+        Ok(Pinned { path: canon.clone(), canon })
+    }
+}
+
+/// La carpeta sigue siendo la misma ruta canónica (ningún componente se ha vuelto un enlace).
+#[cfg(unix)]
+fn reverify(canon: &Path) -> Result<(), Fail> {
+    match fs::canonicalize(canon) {
+        Ok(c) if c == canon => Ok(()),
+        _ => Err(Fail(404, "")),
+    }
 }
 
 /// (raíz, carpeta contenedora canónica, nombre) de la ruta virtual `comps`. Las raíces mismas no se tocan.
-fn parent_and_name<'a>(ctx: &'a Ctx, comps: &[String]) -> Result<(&'a Root, PathBuf, String), Fail> {
+fn parent_and_name<'a>(ctx: &'a Ctx, comps: &[String]) -> Result<(&'a Root, Pinned, String), Fail> {
     let (name, parent) = comps.split_last().ok_or(Fail(400, ""))?;
     if parent.is_empty() {
         return Err(Fail(403, "root"));
@@ -174,7 +261,7 @@ fn parent_and_name<'a>(ctx: &'a Ctx, comps: &[String]) -> Result<(&'a Root, Path
             return Err(Fail(403, "root"));
         }
     }
-    Ok((root, dir, name.clone()))
+    Ok((root, pin(root, dir)?, name.clone()))
 }
 
 /// Identidad de la entrada (sin seguir un enlace en el último componente): igual ⇔ mismo archivo.
@@ -216,7 +303,7 @@ fn drain(s: &mut Stream, req: &Req) {
     let mut buf = [0u8; 16 * 1024];
     while left > 0 && t0.elapsed() < TIME {
         s.set_deadline(Some(Duration::from_secs(5)));
-        let want = buf.len().min(left as usize);
+        let want = usize::try_from(left).map_or(buf.len(), |l| l.min(buf.len()));
         match s.read(&mut buf[..want]) {
             Ok(0) | Err(_) => break,
             Ok(n) => left -= n as u64,
@@ -275,8 +362,8 @@ fn put_file(s: &mut Stream, ctx: &Ctx, req: &Req, tail: &str, body_read: &mut bo
     if req.content_length > ctx.max_upload {
         return Err(413.into());
     }
-    let tmp = new_temp(&dir);
-    let r = put_body(s, req, &tmp, old.as_ref(), &target, only_new, body_read);
+    let tmp = new_temp(&dir).map_err(|e| Fail::from(status_of(&e)))?;
+    let r = put_body(s, req, &tmp.path, old.as_ref(), &target, only_new, body_read);
     forget_temp(&tmp);
     r?;
     eprintln!("[escritura] subido {} ({} B)", comps.join("/"), req.content_length);
@@ -287,20 +374,30 @@ fn put_body(s: &mut Stream, req: &Req, tmp: &Path, old: Option<&fs::Metadata>, t
     let mut f = OpenOptions::new().write(true).create_new(true).open(tmp).map_err(|e| status_of(&e))?;
     *body_read = true;
     let r = (|| -> io::Result<()> {
+        // `usize::try_from`: en 32 bits, `left as usize` truncaría (4 GiB → 0)
+        let fit = |left: u64, n: usize| usize::try_from(left).map_or(n, |l| l.min(n));
         let mut left = req.content_length;
-        let first = req.leftover.len().min(left as usize);
+        let first = fit(left, req.leftover.len());
         f.write_all(&req.leftover[..first])?;
         left -= first as u64;
         let mut buf = vec![0u8; 64 * 1024];
+        // plazo de cada lectura: `BODY_STALL`, y además el ritmo medio mínimo desde el principio
+        let t0 = Instant::now();
+        let mut got = 0u64;
         while left > 0 {
-            s.set_deadline(Some(BODY_STALL));
-            let want = buf.len().min(left as usize);
+            let by_rate = (BODY_STALL + Duration::from_secs(got / BODY_MIN_RATE)).checked_sub(t0.elapsed());
+            let Some(wait) = by_rate.map(|r| r.min(BODY_STALL)).filter(|w| !w.is_zero()) else {
+                return Err(io::ErrorKind::TimedOut.into());
+            };
+            s.set_deadline(Some(wait));
+            let want = fit(left, buf.len());
             let n = s.read(&mut buf[..want])?;
             if n == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             f.write_all(&buf[..n])?;
             left -= n as u64;
+            got += n as u64;
         }
         s.set_deadline(None);
         f.flush()?;
@@ -360,7 +457,7 @@ fn op(ctx: &Ctx, req: &Req) -> Result<(), Fail> {
             let md = fs::symlink_metadata(&t).map_err(|e| status_of(&e))?;
             if md.is_dir() {
                 // lo oculto no se ve ni se lista: tampoco se borra de rebote; y nada demasiado profundo
-                check_tree(&t, !ctx.hidden)?;
+                check_tree(&t, !ctx.hidden, false)?;
                 ioe(remove_tree(&t))
             } else {
                 ioe(fs::remove_file(t))
@@ -374,8 +471,13 @@ fn op(ctx: &Ctx, req: &Req) -> Result<(), Fail> {
             }
             let (src, dst) = (d1.join(n1), d2.join(n2));
             let md = fs::symlink_metadata(&src).map_err(|e| status_of(&e))?;
-            if md.is_dir() && !ctx.hidden {
-                check_tree(&src, true)?;
+            // Un enlace no se mueve, ni suelto ni dentro de una carpeta: llevado a otro sitio podría
+            // quedar en medio de una ruta que otra petición ya comprobó (o, si es relativo, apuntar fuera).
+            if md.file_type().is_symlink() {
+                return Err(Fail(409, "symlink"));
+            }
+            if md.is_dir() {
+                check_tree(&src, !ctx.hidden, true)?;
             }
             // nunca se pisa nada: solo un cambio de mayúsculas puede «existir» ya en el destino, y solo si
             // es el mismo archivo
@@ -445,9 +547,10 @@ const TREE_MAX_ENTRIES: usize = 1_000_000;
 const TREE_MAX_DEPTH: usize = 1024;
 
 /// Antes de `rmrf`/`mv` de una carpeta: recorre el árbol sin recursión y sin seguir enlaces. Niega (409)
-/// si hay algo oculto (con `hidden`; motivo «hidden»), si es más profundo o más grande que los topes
-/// («too_big»), o si una carpeta no se puede leer («unreadable»): ante la duda, no.
-fn check_tree(dir: &Path, hidden: bool) -> Result<(), Fail> {
+/// si hay algo oculto (con `hidden`; motivo «hidden»), algún enlace (con `links`; motivo «symlink»), si
+/// es más profundo o más grande que los topes («too_big»), o si una carpeta no se puede leer
+/// («unreadable»): ante la duda, no.
+fn check_tree(dir: &Path, hidden: bool, links: bool) -> Result<(), Fail> {
     let unreadable = || Fail(409, "unreadable");
     let mut budget = TREE_MAX_ENTRIES;
     let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
@@ -459,7 +562,11 @@ fn check_tree(dir: &Path, hidden: bool) -> Result<(), Fail> {
             if hidden && e.file_name().to_string_lossy().starts_with('.') {
                 return Err(Fail(409, "hidden"));
             }
-            if e.file_type().map_err(|_| unreadable())?.is_dir() {
+            let t = e.file_type().map_err(|_| unreadable())?;
+            if links && t.is_symlink() {
+                return Err(Fail(409, "symlink"));
+            }
+            if t.is_dir() {
                 if depth + 1 >= TREE_MAX_DEPTH {
                     return Err(Fail(409, "too_big"));
                 }
@@ -490,7 +597,7 @@ fn mkdirs(ctx: &Ctx, comps: &[String]) -> io::Result<()> {
         _ => io::ErrorKind::NotFound,
     });
     let mut n = comps.len();
-    let (_, mut dir) = loop {
+    let (root, dir) = loop {
         if n == 0 {
             return Err(bad(403));
         }
@@ -502,6 +609,8 @@ fn mkdirs(ctx: &Ctx, comps: &[String]) -> io::Result<()> {
     if !dir.is_dir() {
         return Err(bad(409));
     }
+    let base = pin(root, dir).map_err(|f| bad(f.0))?;
+    let mut dir = base.to_path_buf();
     for c in &comps[n..] {
         if !ctx.hidden && c.starts_with('.') {
             return Err(bad(403));
@@ -514,10 +623,20 @@ fn mkdirs(ctx: &Ctx, comps: &[String]) -> io::Result<()> {
 
 /// Copia un archivo sin pisar nada: si el destino existe (o aparece mientras se copia), 409.
 fn copy(ctx: &Ctx, from: &[String], to: &[String]) -> Result<(), Fail> {
+    let not_file = || Fail(400, "not_file");
     let (r1, src) = jail::resolve(&ctx.roots, from, ctx.hidden).ok_or(Fail(404, ""))?;
-    let md = fs::metadata(&src).map_err(|e| status_of(&e))?;
+    // el origen se abre en su carpeta fijada y sin seguir un enlace; antes se mira que sea un archivo
+    // normal (abrir un FIFO para leer se quedaría esperando a quien escriba)
+    let (Some(sd), Some(sn)) = (src.parent().filter(|d| d.starts_with(&r1.path)), src.file_name()) else { return Err(not_file()) };
+    let sdir = pin(r1, sd.to_path_buf())?;
+    let sp = sdir.join(sn);
+    if !fs::symlink_metadata(&sp).map_err(|e| status_of(&e))?.is_file() {
+        return Err(not_file());
+    }
+    let f = crate::server::open_nofollow(&sp).map_err(|e| status_of(&e))?;
+    let md = f.metadata().map_err(|e| status_of(&e))?;
     if !md.is_file() {
-        return Err(Fail(400, "not_file"));
+        return Err(not_file());
     }
     if md.len() > ctx.max_upload {
         return Err(413.into());
@@ -530,13 +649,23 @@ fn copy(ctx: &Ctx, from: &[String], to: &[String]) -> Result<(), Fail> {
     if fs::symlink_metadata(&dst).is_ok() {
         return Err(Fail(409, "exists"));
     }
-    let tmp = new_temp(&d2);
-    let r = match fs::copy(&src, &tmp) {
-        Err(e) => Err(e),
-        Ok(_) => rename_noreplace(&tmp, &dst, false),
-    };
-    if r.is_err() {
-        let _ = fs::remove_file(&tmp);
+    let tmp = new_temp(&d2).map_err(|e| Fail::from(status_of(&e)))?;
+    let mut created = false;
+    let r = (|| -> io::Result<()> {
+        let mut out = OpenOptions::new().write(true).create_new(true).open(&tmp.path)?;
+        created = true;
+        // con tope aunque el origen crezca mientras se copia
+        let n = io::copy(&mut (&f).take(ctx.max_upload + 1), &mut out)?;
+        if n > ctx.max_upload {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let _ = out.set_permissions(md.permissions());
+        drop(out);
+        rename_noreplace(&tmp.path, &dst, false)
+    })();
+    // solo se borra el temporal si lo creó esta copia (con `create_new`, uno ajeno no se toca)
+    if r.is_err() && created {
+        let _ = fs::remove_file(&tmp.path);
     }
     forget_temp(&tmp);
     r.map_err(|e| Fail::from(status_of(&e)))
@@ -557,7 +686,7 @@ mod tests {
     }
 
     fn start(write: bool, max_upload: u64) -> Srv {
-        let dir = std::env::temp_dir().join(format!("fbs_w_{}_{}", std::process::id(), crate::write::rand_hex()));
+        let dir = std::env::temp_dir().join(format!("fbs_w_{}_{}", std::process::id(), crate::write::rand_hex().unwrap()));
         std::fs::create_dir_all(dir.join("raiz/sub")).unwrap();
         std::fs::create_dir_all(dir.join("fuera")).unwrap();
         std::fs::write(dir.join("fuera/secreto.txt"), "no").unwrap();
@@ -669,7 +798,44 @@ mod tests {
             assert_ne!(put(&s, "enlace/x.txt", b"x"), 200);
             assert!(!s.dir.join("fuera/x.txt").exists());
             assert_eq!(std::fs::read_to_string(s.dir.join("fuera/secreto.txt")).unwrap(), "no");
+            // los enlaces no se mueven: ni sueltos ni dentro de una carpeta
+            assert_eq!(op(&s, "op=mv&p=raiz/enlace&to=raiz/sub/enlace"), 409);
+            std::os::unix::fs::symlink(s.dir.join("fuera"), s.dir.join("raiz/sub/dentro")).unwrap();
+            assert_eq!(op(&s, "op=mv&p=raiz/sub&to=raiz/otra"), 409);
+            assert!(s.dir.join("raiz/sub/dentro").is_symlink() && s.dir.join("raiz/enlace").is_symlink());
+            // y en una carpeta con un enlace dentro se sigue pudiendo copiar
+            assert_eq!(op(&s, "op=cp&p=raiz/a.txt&to=raiz/sub/b.txt"), 200);
+            assert_eq!(std::fs::read_to_string(s.dir.join("raiz/sub/b.txt")).unwrap(), "hola");
         }
+        let _ = std::fs::remove_dir_all(&s.dir);
+    }
+
+    /// `pin` no atraviesa un enlace puesto donde se comprobó una carpeta (carrera entre comprobar y usar).
+    #[cfg(unix)]
+    #[test]
+    fn pin_no_sigue_un_enlace_intermedio() {
+        let s = start(true, 1 << 20);
+        let root = Root { name: "raiz".into(), path: std::fs::canonicalize(s.dir.join("raiz")).unwrap() };
+        let sub = root.path.join("sub");
+        assert!(super::pin(&root, sub.clone()).is_ok());
+        // `sub` pasa a ser un enlace hacia fuera después de comprobarlo
+        std::fs::remove_dir(&sub).unwrap();
+        std::os::unix::fs::symlink(s.dir.join("fuera"), &sub).unwrap();
+        assert!(super::pin(&root, sub.clone()).is_err());
+        let _ = std::fs::remove_dir_all(&s.dir);
+    }
+
+    /// Una carpeta fijada sigue siendo la misma aunque después la cambien de nombre.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn la_carpeta_fijada_no_se_mueve() {
+        let s = start(true, 1 << 20);
+        let root = Root { name: "raiz".into(), path: std::fs::canonicalize(s.dir.join("raiz")).unwrap() };
+        let p = super::pin(&root, root.path.join("sub")).unwrap();
+        std::fs::rename(root.path.join("sub"), root.path.join("sub2")).unwrap();
+        std::os::unix::fs::symlink(s.dir.join("fuera"), root.path.join("sub")).unwrap();
+        std::fs::write(p.join("n.txt"), "x").unwrap();
+        assert!(root.path.join("sub2/n.txt").exists() && !s.dir.join("fuera/n.txt").exists());
         let _ = std::fs::remove_dir_all(&s.dir);
     }
 
@@ -729,7 +895,7 @@ mod tests {
 
     #[test]
     fn raices_anidadas_no_se_tocan_desde_la_exterior() {
-        let dir = std::env::temp_dir().join(format!("fbs_n_{}_{}", std::process::id(), crate::write::rand_hex()));
+        let dir = std::env::temp_dir().join(format!("fbs_n_{}_{}", std::process::id(), crate::write::rand_hex().unwrap()));
         std::fs::create_dir_all(dir.join("x/sub/dentro")).unwrap();
         std::fs::write(dir.join("x/sub/dentro/f"), "1").unwrap();
         let canon = |p: &str| std::fs::canonicalize(dir.join(p)).unwrap();

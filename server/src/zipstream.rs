@@ -40,11 +40,13 @@ pub struct Zip<W: Write> {
     w: W,
     pos: u64,
     entries: Vec<Central>,
+    /// Búfer de lectura de `add_file`, uno para todo el ZIP (no uno por archivo).
+    buf: Vec<u8>,
 }
 
 impl<W: Write> Zip<W> {
     pub fn new(w: W) -> Self {
-        Zip { w, pos: 0, entries: Vec::new() }
+        Zip { w, pos: 0, entries: Vec::new(), buf: Vec::new() }
     }
 
     pub fn count(&self) -> usize {
@@ -98,7 +100,9 @@ impl<W: Write> Zip<W> {
         self.header(name, time, date, false)?;
         let mut crc = 0xFFFF_FFFFu32;
         let mut size = 0u64;
-        let mut buf = vec![0u8; 64 * 1024];
+        // se saca del `Zip` mientras se usa (`put` toma `&mut self`); si hay error se pierde y ya está
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.resize(64 * 1024, 0);
         while size < limit {
             let want = usize::try_from((limit - size).min(buf.len() as u64)).unwrap_or(buf.len());
             let n = match r.read(&mut buf[..want]) {
@@ -111,6 +115,7 @@ impl<W: Write> Zip<W> {
             self.put(&buf[..n])?;
             size += n as u64;
         }
+        self.buf = buf;
         let crc = !crc;
         let mut d = Vec::with_capacity(24);
         d.extend_from_slice(&0x0807_4b50u32.to_le_bytes());

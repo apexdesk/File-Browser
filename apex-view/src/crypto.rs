@@ -53,7 +53,7 @@ impl Aes {
         })
     }
 
-    pub(crate) fn decrypt(&self, b: &mut [u8]) {
+    pub(crate) fn decrypt(&self, b: &mut [u8; 16]) {
         let b = GenericArray::from_mut_slice(b);
         match self {
             Aes::A128(c) => c.decrypt_block(b),
@@ -62,7 +62,7 @@ impl Aes {
         }
     }
 
-    pub(crate) fn encrypt(&self, b: &mut [u8]) {
+    pub(crate) fn encrypt(&self, b: &mut [u8; 16]) {
         let b = GenericArray::from_mut_slice(b);
         match self {
             Aes::A128(c) => c.encrypt_block(b),
