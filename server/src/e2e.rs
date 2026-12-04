@@ -417,9 +417,6 @@ fn cliente_web_comprimido_y_con_etag() {
     let _ = std::fs::remove_dir_all(&s.dir);
 }
 
-/// Niveles del árbol profundo: macOS no admite rutas de más de 1024 bytes (Linux, 4096).
-const DEEP: usize = if cfg!(target_os = "macos") { 300 } else { 1000 };
-
 fn deep(base: &std::path::Path, levels: usize) -> PathBuf {
     let mut p = base.to_path_buf();
     for _ in 0..levels {
@@ -430,17 +427,18 @@ fn deep(base: &std::path::Path, levels: usize) -> PathBuf {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS no admite rutas de más de 1024 bytes: no se pueden crear estos árboles")]
 fn arboles_profundos_no_tumban_el_servidor() {
     let s = start(Opts { write: true, ..Default::default() });
-    // 1000 niveles (300 en macOS) con algo oculto al fondo: la comprobación (antes recursiva, en la pila de 512 KiB del
+    // 1000 niveles con algo oculto al fondo: la comprobación (antes recursiva, en la pila de 512 KiB del
     // manejador) los recorre sin recursión y lo encuentra
-    let fondo = deep(&s.dir.join("raiz/h"), DEEP);
+    let fondo = deep(&s.dir.join("raiz/h"), 1000);
     std::fs::write(fondo.join(".oculto"), "x").unwrap();
     assert_eq!(op(&s, "op=rmrf&p=raiz/h"), 409);
     assert!(fondo.join(".oculto").exists());
     // mover no destruye lo oculto: se permite (y el árbol entero va con la carpeta)
     assert_eq!(op(&s, "op=mv&p=raiz/h&to=raiz/h2"), 200);
-    assert!(deep(&s.dir.join("raiz/h2"), DEEP).join(".oculto").exists());
+    assert!(deep(&s.dir.join("raiz/h2"), 1000).join(".oculto").exists());
     assert_eq!(op(&s, "op=rmrf&p=raiz/h2"), 409);
     // 700 niveles sin nada oculto se borran (en la pila holgada de `remove_tree`)
     deep(&s.dir.join("raiz/limpio"), 700);
