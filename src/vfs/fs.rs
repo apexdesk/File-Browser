@@ -1,7 +1,6 @@
 //! `std::fs` en el navegador: los archivos son los del equipo que sirve la página, y se piden a
-//! `filebrowser-server` con XHR síncrono (el programa espera la respuesta, como con un disco).
+//! `filebrowser-server` con XHR síncrono (el hilo que lo pide espera la respuesta, como con un disco).
 //! Las rutas son las virtuales del servidor: `/` lista las carpetas compartidas.
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -129,9 +128,24 @@ struct Mem {
     dirs: std::collections::BTreeSet<String>,
 }
 
-thread_local! {
-    static MEM: RefCell<Mem> = RefCell::new(Mem::default());
+/// Estado compartido por todos los hilos (en la web con hilos, cada Worker es uno).
+struct Shared<T>(crate::vfs::sync::Mutex<Option<T>>);
+
+impl<T: Default> Shared<T> {
+    const fn new() -> Self {
+        Shared(crate::vfs::sync::Mutex::new(None))
+    }
+
+    fn with_borrow<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        f(self.0.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
+    }
+
+    fn with_borrow_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        f(self.0.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
+    }
 }
+
+static MEM: Shared<Mem> = Shared::new();
 
 fn is_local(v: &str) -> bool {
     v == LOCAL || v.strip_prefix(LOCAL).is_some_and(|r| r.starts_with('/'))
@@ -223,9 +237,7 @@ struct Listing {
     rows: Vec<(String, Metadata)>,
 }
 
-thread_local! {
-    static LISTINGS: RefCell<HashMap<String, Listing>> = RefCell::new(HashMap::new());
-}
+static LISTINGS: Shared<HashMap<String, Listing>> = Shared::new();
 
 /// Cuánto vale un listado ya pedido (segundos): los `metadata` de cada entrada salen de él.
 const TTL: f64 = 3.0;
@@ -487,9 +499,23 @@ impl File {
     }
 }
 
+/// Error del último envío hecho al soltar un archivo sin `flush` (nadie lo recogió): la interfaz lo
+/// muestra en cuanto puede (`take_drop_error`), y queda también en la consola del navegador.
+static DROP_ERR: crate::vfs::sync::Mutex<Option<String>> = crate::vfs::sync::Mutex::new(None);
+
+pub fn take_drop_error() -> Option<String> {
+    DROP_ERR.lock().ok().and_then(|mut e| e.take())
+}
+
 impl Drop for File {
     fn drop(&mut self) {
-        let _ = self.send();
+        if let Err(e) = self.send() {
+            let msg = format!("{}: {e}", self.path);
+            web_sys::console::error_1(&format!("File Browser: {msg}").into());
+            if let Ok(mut g) = DROP_ERR.lock() {
+                *g = Some(msg);
+            }
+        }
     }
 }
 
@@ -559,6 +585,7 @@ impl Write for File {
 #[derive(Clone, Debug, Default)]
 pub struct OpenOptions {
     write: bool,
+    append: bool,
     create_new: bool,
 }
 
@@ -575,6 +602,7 @@ impl OpenOptions {
     }
     pub fn append(&mut self, a: bool) -> &mut OpenOptions {
         self.write |= a;
+        self.append = a;
         self
     }
     pub fn create(&mut self, _c: bool) -> &mut OpenOptions {
@@ -588,7 +616,25 @@ impl OpenOptions {
         self
     }
     pub fn open<P: AsRef<Path>>(&self, p: P) -> io::Result<File> {
-        if self.write { File::create_with(p, self.create_new) } else { File::open(p) }
+        if !self.write {
+            return File::open(p);
+        }
+        // añadir: se parte de lo que ya hay (el envío reemplaza el archivo entero con el búfer)
+        let prev = if self.append && !self.create_new {
+            match read(p.as_ref()) {
+                Ok(b) => Some(b),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+        let mut f = File::create_with(p, self.create_new)?;
+        if let Some(b) = prev {
+            f.pos = b.len() as u64;
+            f.out = Some(b);
+        }
+        Ok(f)
     }
 }
 

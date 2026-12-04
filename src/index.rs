@@ -11,7 +11,8 @@ use crate::tools::{Search, MAX_RESULTS};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AO};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar};
+use crate::vfs::sync::{Mutex, RwLock};
 use std::time::{Duration};
 use web_time::{SystemTime, UNIX_EPOCH};
 
@@ -111,19 +112,28 @@ impl Index {
                 }
             }
         }
-        let (mut cur, skip) = best?;
-        let comps: Vec<_> = path.components().skip(skip).collect();
-        for c in comps {
-            let want = c.as_os_str().to_str()?;
-            let mut found = None;
-            for i in 0..self.count() {
-                if self.parent[i] == cur && self.is_dir(i) && self.name(i) == want {
-                    found = Some(i as u32);
-                    break;
+        let (root, skip) = best?;
+        let comps: Vec<&str> = path.components().skip(skip).map(|c| c.as_os_str().to_str()).collect::<Option<_>>()?;
+        // en Windows y macOS los nombres no distinguen mayúsculas: «C:\Users\Ana» es «c:\users\ana»
+        let same = |a: &str, b: &str| if cfg!(any(windows, target_os = "macos")) { a == b || a.to_lowercase() == b.to_lowercase() } else { a == b };
+        let cur = match comps.last() {
+            None => root,
+            // una sola pasada por el índice: las carpetas que se llaman como el último componente, y
+            // de ésas la que tiene por encima, uno a uno, los demás componentes hasta la raíz
+            Some(last) => (0..self.count()).find(|&i| {
+                if !self.is_dir(i) || !same(self.name(i), last) {
+                    return false;
                 }
-            }
-            cur = found?;
-        }
+                let mut up = self.parent[i];
+                for want in comps[..comps.len() - 1].iter().rev() {
+                    if up == NO_PARENT || !same(self.name(up as usize), want) {
+                        return false;
+                    }
+                    up = self.parent[up as usize];
+                }
+                up == root
+            })? as u32,
+        };
         (self.flags[cur as usize] & F_UNWALKED == 0).then_some(cur)
     }
 
@@ -366,7 +376,8 @@ fn release_indexer() {
 }
 
 /// Carga en segundo plano el índice guardado por otra ventana si es más nuevo que el que hay.
-fn reload_shared(roots: Vec<PathBuf>, ctx: egui::Context) {
+fn reload_shared(roots: Vec<PathBuf>, ctx: crate::vfs::Ctx) {
+    let ctx = crate::vfs::bg(&ctx);
     if LOADING.swap(true, AO::SeqCst) {
         return;
     }
@@ -561,6 +572,7 @@ pub fn disable() {
 
 /// Activa el índice: carga el guardado (si coincide con las raíces) y recorre de nuevo si hace falta.
 pub fn start(roots: Vec<PathBuf>, ctx: egui::Context) {
+    let ctx = crate::vfs::bg(&ctx);
     // recorrer todo el servidor por la red no tiene sentido: en la web no hay índice
     if cfg!(target_arch = "wasm32") {
         return;
@@ -614,14 +626,14 @@ pub fn tick(roots: Vec<PathBuf>, ctx: &egui::Context) {
             match current() {
                 Some(i) => watch::restart(i),
                 None => {
-                    rebuild(roots, ctx.clone());
+                    rebuild(roots, crate::vfs::bg(ctx));
                     return;
                 }
             }
         } else {
             let disk = Index::built_on_disk(&cache_file());
             if disk.is_some_and(|b| current().is_none_or(|c| b > c.built)) {
-                reload_shared(effective_roots(roots), ctx.clone());
+                reload_shared(effective_roots(roots), crate::vfs::bg(ctx));
             }
             return;
         }
@@ -631,7 +643,7 @@ pub fn tick(roots: Vec<PathBuf>, ctx: &egui::Context) {
         let d = DIRTY.load(AO::Relaxed);
         let changed = d != 0 && now_ms().saturating_sub(d) >= SETTLE_MS && age >= MIN_GAP_SECS;
         if age > STALE_SECS || changed {
-            rebuild(roots, ctx.clone());
+            rebuild(roots, crate::vfs::bg(ctx));
         } else if d != 0 {
             ctx.request_repaint_after(Duration::from_millis(SETTLE_MS));
         }
@@ -648,7 +660,7 @@ struct Work {
     active: usize,
 }
 
-pub fn rebuild(roots: Vec<PathBuf>, ctx: egui::Context) {
+pub fn rebuild(roots: Vec<PathBuf>, ctx: crate::vfs::Ctx) {
     if cfg!(target_arch = "wasm32") {
         return;
     }
@@ -677,7 +689,7 @@ pub fn rebuild(roots: Vec<PathBuf>, ctx: egui::Context) {
         let threads = crate::vfs::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(2, 4);
         let hs: Vec<_> = (0..threads)
             .map(|_| {
-                let (shared, idx, ctx, skip) = (shared.clone(), idx.clone(), ctx.clone(), skip.clone());
+                let (shared, idx, ctx, skip) = (shared.clone(), idx.clone(), crate::vfs::bg(&ctx), skip.clone());
                 crate::vfs::thread::spawn(move || {
                     low_priority();
                     worker(&shared, &idx, gener, &ctx, &skip)
@@ -712,7 +724,7 @@ pub fn rebuild(roots: Vec<PathBuf>, ctx: egui::Context) {
     });
 }
 
-fn worker(shared: &(Mutex<Work>, Condvar), idx: &Mutex<Index>, gener: u64, ctx: &egui::Context, skip: &std::collections::HashSet<PathBuf>) {
+fn worker(shared: &(Mutex<Work>, Condvar), idx: &Mutex<Index>, gener: u64, ctx: &crate::vfs::Ctx, skip: &std::collections::HashSet<PathBuf>) {
     let (lock, cv) = shared;
     let mut last = web_time::Instant::now();
     loop {
@@ -1013,12 +1025,14 @@ mod watch {
         });
     }
 
-    /// Las unidades no cambian entre recorridos: si ya se vigilan, no se hace nada.
+    /// Vigila las unidades que aún no se vigilan (una memoria USB conectada después del arranque
+    /// entra en el siguiente recorrido); las ya vigiladas siguen como estaban.
     pub fn restart(idx: Arc<Index>) {
-        if !HANDLES.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-            return;
-        }
+        let watched: Vec<PathBuf> = HANDLES.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(r, _)| r.clone()).collect();
         for root in idx.roots() {
+            if watched.contains(&root) {
+                continue;
+            }
             let wide: Vec<u16> = root.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
             let h = unsafe {
                 CreateFileW(
@@ -1149,6 +1163,7 @@ mod watch {
 /// Si la carpeta pedida no está indexada (montaje de red, tope…) o ha cambiado desde el último
 /// recorrido, el propio hilo de la búsqueda recorre el disco: nada de eso se hace en la interfaz.
 pub fn spawn_search(scope: Option<PathBuf>, needle: String, hidden: bool, ctx: egui::Context) -> Option<Arc<Search>> {
+    let ctx = crate::vfs::bg(&ctx);
     let idx = current()?;
     let st = Arc::new(Search::default());
     st.scanned.store(idx.count() as u64, AO::Relaxed);
@@ -1188,13 +1203,20 @@ pub fn spawn_search(scope: Option<PathBuf>, needle: String, hidden: bool, ctx: e
         let hits: Vec<Vec<u32>> = crate::vfs::thread::scope(|sc| {
             let hs: Vec<_> = (0..threads)
                 .map(|t| {
-                    let (idx, needle) = (&idx, &needle);
+                    let (idx, needle, cancel) = (&idx, &needle, &s.cancel);
                     sc.spawn(move || {
                         let (a, b) = ((t * chunk).min(n), ((t + 1) * chunk).min(n));
-                        (a..b)
-                            .filter(|&i| idx.parent[i] != NO_PARENT && crate::tools::name_matches(idx.name(i), needle))
-                            .map(|i| i as u32)
-                            .collect::<Vec<u32>>()
+                        let mut v = Vec::new();
+                        for i in a..b {
+                            // un índice de millones de nombres: se puede parar a mitad
+                            if i % 65_536 == 0 && cancel.load(AO::Relaxed) {
+                                break;
+                            }
+                            if idx.parent[i] != NO_PARENT && crate::tools::name_matches(idx.name(i), needle) {
+                                v.push(i as u32);
+                            }
+                        }
+                        v
                     })
                 })
                 .collect();
@@ -1229,6 +1251,10 @@ pub fn spawn_search(scope: Option<PathBuf>, needle: String, hidden: bool, ctx: e
                 continue;
             }
             let path = idx.path_of(i as usize);
+            // lo borrado desde el último recorrido sigue en el índice: no se muestra ni gasta el tope
+            if crate::vfs::fs::symlink_metadata(&path).is_err() {
+                continue;
+            }
             if !extra.is_empty() {
                 seen.insert(path.clone());
             }
@@ -1337,6 +1363,10 @@ mod tests {
         let d = crate::vfs::temp_dir().join(format!("fbidxs{}", crate::vfs::pid()));
         let _ = crate::vfs::fs::remove_dir_all(&d);
         crate::vfs::fs::create_dir_all(d.join("a")).unwrap();
+        // lo que el índice da tiene que existir aún (lo borrado después del recorrido no se muestra)
+        for n in ["Canción.txt", "cancio\u{301}n2.txt"] {
+            crate::vfs::fs::write(d.join("a").join(n), "x").unwrap();
+        }
         let set = |built: u64| {
             let mut ix = Index::default();
             let r = ix.push(&d.to_string_lossy(), NO_PARENT, F_DIR);

@@ -39,6 +39,10 @@ pub struct Req {
     pub lang: Lang,
     /// Última dirección de `X-Forwarded-For` (solo cuenta con `--proxy` y si la conexión llega del propio equipo).
     pub fwd: Option<String>,
+    /// HTTP/1.1 sin `Connection: close`: el cliente admite reutilizar la conexión.
+    pub keep: bool,
+    /// `Accept-Encoding` incluye gzip.
+    pub gzip: bool,
     /// `X-Forwarded-Proto: https` (el intermediario terminó TLS); con `--proxy`, la cookie lleva `Secure`.
     pub fwd_https: bool,
 }
@@ -151,7 +155,7 @@ pub fn parse(head: &[u8]) -> Result<Req, u16> {
         return Err(400);
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let mut req = Req { method, head: head_only, path: path.to_string(), query: query.to_string(), range: None, inm: None, auth: None, cookie: None, content_length: 0, has_length: false, origin: None, host: None, xfb: false, leftover: Vec::new(), lang: Lang::Es, fwd: None, fwd_https: false };
+    let mut req = Req { method, head: head_only, path: path.to_string(), query: query.to_string(), range: None, inm: None, auth: None, cookie: None, content_length: 0, has_length: false, origin: None, host: None, xfb: false, leftover: Vec::new(), lang: Lang::Es, fwd: None, fwd_https: false, keep: version == "HTTP/1.1", gzip: false };
     let mut n = 0;
     let mut seen = std::collections::HashSet::new();
     for l in lines {
@@ -203,6 +207,20 @@ pub fn parse(head: &[u8]) -> Result<Req, u16> {
             "host" => req.host = Some(v.to_string()),
             "x-fb" => req.xfb = v == "1",
             "accept-language" => req.lang = pick_lang(v),
+            "connection" => {
+                if v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")) {
+                    req.keep = false;
+                }
+            }
+            "accept-encoding" => {
+                req.gzip = v.split(',').any(|t| {
+                    let mut it = t.split(';');
+                    let enc = it.next().unwrap_or("").trim();
+                    // «gzip;q=0» es un rechazo explícito
+                    let q = it.find_map(|p| p.trim().strip_prefix("q=").and_then(|q| q.parse::<f32>().ok())).unwrap_or(1.0);
+                    enc.eq_ignore_ascii_case("gzip") && q > 0.0
+                })
+            }
             // puede repetirse: cuenta la última dirección (la que puso el intermediario más cercano)
             "x-forwarded-proto" => req.fwd_https = v.rsplit(',').next().is_some_and(|p| p.trim_matches([' ', '\t']).eq_ignore_ascii_case("https")),
             "x-forwarded-for" => req.fwd = v.rsplit(',').next().map(|a| a.trim_matches([' ', '\t']).to_string()).filter(|a| !a.is_empty()),
@@ -249,6 +267,19 @@ thread_local! {
     /// Cabeceras que lleva cualquier respuesta de esta conexión (un hilo por conexión y una petición por
     /// conexión): así `Set-Cookie` sale igual en un listado, una descarga, un ZIP o un error.
     static EXTRA: std::cell::RefCell<Vec<(&'static str, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// La petición en curso admite seguir con la conexión abierta (`set_keep`) y la respuesta escrita
+    /// lo permitió (`kept`): su cuerpo tiene longitud conocida.
+    static KEEP: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+}
+
+/// La respuesta siguiente puede dejar la conexión abierta (si su longitud se conoce).
+pub fn set_keep(k: bool) {
+    KEEP.with(|c| c.set((k, false)));
+}
+
+/// ¿La última respuesta se escribió con `Connection: keep-alive`?
+pub fn kept() -> bool {
+    KEEP.with(|c| c.get().1)
 }
 
 /// Añade una cabecera a todas las respuestas que se escriban después desde este hilo.
@@ -275,7 +306,17 @@ pub fn write_head(w: &mut impl Write, code: u16, headers: &[(&str, String)]) -> 
         let v: String = v.chars().filter(|c| *c != '\r' && *c != '\n').collect();
         o.push_str(&format!("{k}: {v}\r\n"));
     }
-    o.push_str("Connection: close\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nCross-Origin-Resource-Policy: same-origin\r\nCross-Origin-Opener-Policy: same-origin\r\n\r\n");
+    // la conexión sigue abierta sólo si el cuerpo tiene longitud (o no lleva cuerpo): si no, su
+    // final es el cierre
+    let framed = code == 304 || code == 204 || headers.iter().chain(extra.iter()).any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+    let keep = KEEP.with(|c| {
+        let (want, _) = c.get();
+        let k = want && framed && (200..400).contains(&code);
+        c.set((want, k));
+        k
+    });
+    o.push_str(if keep { "Connection: keep-alive\r\nKeep-Alive: timeout=5, max=100\r\n" } else { "Connection: close\r\n" });
+    o.push_str("X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nCross-Origin-Resource-Policy: same-origin\r\nCross-Origin-Opener-Policy: same-origin\r\n\r\n");
     w.write_all(o.as_bytes())
 }
 
@@ -287,8 +328,10 @@ pub fn send(w: &mut impl Write, code: u16, ctype: &str, body: &[u8], head_only: 
         ("Cache-Control", "private, no-store".to_string()),
         ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'".to_string()),
     ];
-    if extra.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-security-policy")) {
-        h.retain(|(k, _)| !k.eq_ignore_ascii_case("content-security-policy"));
+    for key in ["content-security-policy", "cache-control"] {
+        if extra.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)) {
+            h.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
+        }
     }
     h.extend(extra.iter().map(|(k, v)| (*k, v.clone())));
     write_head(w, code, &h)?;

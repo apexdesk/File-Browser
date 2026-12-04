@@ -26,8 +26,9 @@ struct Shared {
 
 pub(crate) struct Doc {
     pkg: Package,
-    /// Worksheet parts, in tab order.
+    /// Worksheet parts, in tab order, and their names.
     sheets: Vec<String>,
+    names: Vec<String>,
     workbook: String,
     date1904: bool,
     shared: Option<Shared>,
@@ -60,6 +61,7 @@ impl Doc {
         let rels = pkg.rels(&workbook);
         let date1904 = root.child("workbookPr").and_then(|p| p.attr("date1904")).is_some_and(|v| v == "1" || v == "true");
         let mut sheets = Vec::new();
+        let mut names = Vec::new();
         if let Some(list) = root.child("sheets") {
             for s in list.children("sheet").take(limits.max_pages.max(1)) {
                 if matches!(s.attr("state"), Some("hidden" | "veryHidden")) {
@@ -68,17 +70,26 @@ impl Doc {
                 let Some(rel) = s.attr("id").and_then(|id| rels.get(id)) else { continue };
                 if rel.kind == "worksheet" && !rel.external && pkg.has(&rel.target) {
                     sheets.push(rel.target.clone());
+                    names.push(s.attr("name").map(|v| v.to_string()).unwrap_or_default());
                 }
             }
         }
         if sheets.is_empty() {
             return Err(crate::ooxml::bad("the workbook has no worksheet to show"));
         }
-        Ok(Doc { pkg, sheets, workbook, date1904, shared: None, pages: VecDeque::new(), fonts: FontCache::new(fonts.clone()), pictures: Pictures::default(), limits: limits.clone() })
+        Ok(Doc { pkg, sheets, names, workbook, date1904, shared: None, pages: VecDeque::new(), fonts: FontCache::new(fonts.clone()), pictures: Pictures::default(), limits: limits.clone() })
     }
 
     pub fn page_count(&self) -> usize {
         self.sheets.len()
+    }
+
+    pub fn page_name(&self, n: usize) -> Option<String> {
+        self.names.get(n).filter(|s| !s.is_empty()).cloned()
+    }
+
+    pub fn clipped(&mut self, n: usize) -> bool {
+        self.page(n).is_ok_and(|p| p.clipped)
     }
 
     fn page(&mut self, n: usize) -> Result<&Page, Error> {

@@ -4,7 +4,8 @@
 use crate::vfs::{KindV as _, PathV as _};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use crate::vfs::sync::Mutex;
 
 /// Rutas pedidas en la línea de órdenes (ya absolutas).
 static TARGETS: OnceLock<Vec<PathBuf>> = OnceLock::new();
@@ -862,7 +863,7 @@ pub fn can_install() -> bool {
     #[cfg(target_os = "linux")]
     return !in_flatpak();
     #[cfg(not(target_os = "linux"))]
-    return cfg!(windows);
+    return cfg!(any(windows, target_os = "macos"));
 }
 
 /// Primera línea de los archivos de D-Bus que escribimos: sólo tocamos los que la llevan.
@@ -1048,12 +1049,75 @@ pub fn uninstall() -> Result<String, String> {
     Ok("Removed the folder context menu entries".into())
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+/// macOS: la aplicación (su paquete declara `public.folder` en CFBundleDocumentTypes) pasa a ser la
+/// predeterminada para abrir carpetas desde otros programas; deshacerlo devuelve el papel al Finder.
+#[cfg(target_os = "macos")]
+mod mac_folder {
+    use std::ffi::c_void;
+    type CFRef = *const c_void;
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFBundleGetMainBundle() -> CFRef;
+        fn CFBundleGetIdentifier(b: CFRef) -> CFRef;
+        fn CFStringCreateWithBytes(alloc: CFRef, bytes: *const u8, len: isize, encoding: u32, external: u8) -> CFRef;
+        fn CFRelease(cf: CFRef);
+    }
+    #[link(name = "CoreServices", kind = "framework")]
+    unsafe extern "C" {
+        fn LSSetDefaultRoleHandlerForContentType(uti: CFRef, roles: u32, bundle_id: CFRef) -> i32;
+    }
+
+    fn cfstr(s: &str) -> CFRef {
+        // SAFETY: bytes UTF-8 con su longitud; quien lo pide lo libera.
+        unsafe { CFStringCreateWithBytes(std::ptr::null(), s.as_ptr(), s.len() as isize, 0x0800_0100, 0) }
+    }
+
+    /// `bundle`: el identificador a fijar, o `None` para el de esta aplicación (si va en su paquete .app).
+    pub fn set(bundle: Option<&str>) -> Result<(), String> {
+        // SAFETY: el identificador del paquete principal es suyo (no se libera); los CFString creados
+        // aquí se liberan una vez.
+        unsafe {
+            let (id, owned) = match bundle {
+                Some(b) => (cfstr(b), true),
+                None => {
+                    let main = CFBundleGetMainBundle();
+                    let id = if main.is_null() { std::ptr::null() } else { CFBundleGetIdentifier(main) };
+                    (id, false)
+                }
+            };
+            if id.is_null() {
+                return Err(crate::i18n::t("Sólo funciona con la aplicación instalada (paquete .app)").into());
+            }
+            let uti = cfstr("public.folder");
+            // kLSRolesViewer | kLSRolesEditor
+            let st = LSSetDefaultRoleHandlerForContentType(uti, 0x2 | 0x4, id);
+            CFRelease(uti);
+            if owned {
+                CFRelease(id);
+            }
+            if st == 0 { Ok(()) } else { Err(crate::i18n::tf("Error de macOS {}", &[&st])) }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn install() -> Result<String, String> {
+    mac_folder::set(None)?;
+    Ok(crate::i18n::t("Ahora las carpetas se abren con esta aplicación").into())
+}
+
+#[cfg(target_os = "macos")]
+pub fn uninstall() -> Result<String, String> {
+    mac_folder::set(Some("com.apple.finder"))?;
+    Ok(crate::i18n::t("Las carpetas vuelven a abrirse con el Finder").into())
+}
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 pub fn install() -> Result<String, String> {
     Err(crate::i18n::t("No disponible en esta plataforma: usa el paquete de la aplicación").into())
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 pub fn uninstall() -> Result<String, String> {
     Err(crate::i18n::t("No disponible en esta plataforma").into())
 }

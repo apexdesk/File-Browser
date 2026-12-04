@@ -217,7 +217,24 @@ impl Spec {
                 l.args.extend(argv.iter().cloned());
                 Some(l)
             }
-            // en Windows y macOS no hay aplicaciones con `Terminal=true`
+            // macOS: Terminal e iTerm ejecutan una orden de shell por AppleScript
+            Kind::MacApp => {
+                let app = self.argv.last()?;
+                let q = |x: &str| format!("'{}'", x.replace('\'', r"'\''"));
+                let mut cmd = format!("cd {} &&", q(&dir.to_string_lossy()));
+                for a in argv {
+                    cmd.push(' ');
+                    cmd.push_str(&q(&a.to_string_lossy()));
+                }
+                let lit = format!("\"{}\"", cmd.replace('\\', "\\\\").replace('"', "\\\""));
+                let script = match app.trim_end_matches(".app").rsplit('/').next().unwrap_or("") {
+                    "Terminal" => format!("tell application \"Terminal\"\nactivate\ndo script {lit}\nend tell"),
+                    "iTerm" | "iTerm2" => format!("tell application \"iTerm\"\nactivate\ncreate window with default profile command {lit}\nend tell"),
+                    _ => return None,
+                };
+                Some(Launch { program: "osascript".into(), args: vec!["-e".into(), script.into()], cwd: dir.to_path_buf(), new_console: false })
+            }
+            // en Windows no hay aplicaciones con `Terminal=true`
             _ => None,
         }
     }

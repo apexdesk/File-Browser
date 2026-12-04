@@ -1,4 +1,5 @@
-//! Cómics en CBZ (zip) y CBR (rar): una página por imagen, en orden natural de nombre.
+//! Cómics en CBZ (zip), CBR (rar), CB7 (7z) y CBT (tar): una página por imagen, en orden natural
+//! de nombre. Los que no son zip se extraen página a página, según se van viendo.
 #[allow(unused_imports)]
 use crate::vfs::{KindV as _, PathV as _};
 use crate::docview::Pages;
@@ -11,7 +12,7 @@ use std::path::{Path, PathBuf};
 const MAX_PAGE_BYTES: u64 = 96 << 20;
 
 pub fn is_comic_ext(e: &str) -> bool {
-    matches!(e.to_ascii_lowercase().as_str(), "cbz" | "cbr")
+    matches!(e.to_ascii_lowercase().as_str(), "cbz" | "cbr" | "cb7" | "cbt")
 }
 
 fn is_image_name(n: &str) -> bool {
@@ -24,9 +25,8 @@ fn is_image_name(n: &str) -> bool {
 
 enum Src {
     Zip(zip::ZipArchive<BufReader<File>>),
-    /// páginas extraídas a una carpeta temporal (RAR no permite acceso directo)
-    #[cfg_attr(any(target_os = "android", target_arch = "wasm32"), allow(dead_code))]
-    Dir(PathBuf),
+    /// rar, 7z o tar (sin acceso directo cómodo): cada página se extrae al verla, a una carpeta temporal
+    Lazy { archive: PathBuf, dir: PathBuf },
 }
 
 pub struct Comic {
@@ -36,15 +36,10 @@ pub struct Comic {
 
 impl Drop for Comic {
     fn drop(&mut self) {
-        if let Src::Dir(d) = &self.src {
-            let _ = crate::vfs::fs::remove_dir_all(d);
+        if let Src::Lazy { dir, .. } = &self.src {
+            let _ = crate::vfs::fs::remove_dir_all(dir);
         }
     }
-}
-
-fn is_rar(path: &Path) -> bool {
-    let mut m = [0u8; 4];
-    File::open(path).and_then(|mut f| f.read_exact(&mut m)).is_ok() && &m == b"Rar!"
 }
 
 #[allow(dead_code)]
@@ -59,8 +54,22 @@ pub fn open_cancel(path: &Path, cancel: &dyn Fn() -> bool) -> Result<Comic, Stri
 
 fn open_inner(path: &Path, only_first: bool, cancel: &dyn Fn() -> bool) -> Result<Comic, String> {
     let t = crate::i18n::t;
-    if is_rar(path) {
-        return open_rar(path, only_first, cancel);
+    let _ = only_first;
+    let fmt = crate::archive::detect_content(path);
+    if fmt.is_some_and(|f| f != crate::archive::Format::Zip) {
+        if cancel() {
+            return Err(t("No se pudo mostrar el documento").into());
+        }
+        let l = crate::archive::list(path, 100_000, std::time::Duration::from_secs(20))?;
+        let mut names: Vec<String> = l.items.into_iter().filter(|i| !i.dir && i.size <= MAX_PAGE_BYTES && is_image_name(&i.name)).map(|i| i.name).collect();
+        names.sort_by(|a, b| crate::fsys::natural_cmp(a, b));
+        names.dedup();
+        if names.is_empty() {
+            return Err(t("No se pudo mostrar el documento").into());
+        }
+        let stamp = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = dirs::cache_dir().unwrap_or_else(crate::vfs::temp_dir).join("filebrowser").join(format!("comic-{}-{stamp}", crate::vfs::pid()));
+        return Ok(Comic { src: Src::Lazy { archive: path.to_path_buf(), dir }, names });
     }
     let f = File::open(path).map_err(|_| t("No se pudo abrir").to_string())?;
     let ar = zip::ZipArchive::new(BufReader::new(f)).map_err(|_| t("No se pudo mostrar el documento").to_string())?;
@@ -71,85 +80,6 @@ fn open_inner(path: &Path, only_first: bool, cancel: &dyn Fn() -> bool) -> Resul
         return Err(t("No se pudo mostrar el documento").into());
     }
     Ok(Comic { src: Src::Zip(ar), names })
-}
-
-#[cfg(any(target_os = "android", target_arch = "wasm32"))]
-fn open_rar(_: &Path, _: bool, _: &dyn Fn() -> bool) -> Result<Comic, String> {
-    Err(crate::i18n::t("No se pudo mostrar el documento").into())
-}
-
-/// Borra la carpeta de extracción si no se llega a entregar (error, cancelación o pánico).
-#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
-struct DirGuard(Option<PathBuf>);
-
-#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
-impl Drop for DirGuard {
-    fn drop(&mut self) {
-        if let Some(d) = self.0.take() {
-            let _ = crate::vfs::fs::remove_dir_all(d);
-        }
-    }
-}
-
-#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
-fn open_rar(path: &Path, only_first: bool, cancel: &dyn Fn() -> bool) -> Result<Comic, String> {
-    let fail = || crate::i18n::t("No se pudo mostrar el documento").to_string();
-    let mut names: Vec<String> = unrar::Archive::new(path)
-        .open_for_listing()
-        .map_err(|_| fail())?
-        .flatten()
-        .filter(|e| e.is_file() && !e.is_encrypted() && is_image_name(&e.filename.to_string_lossy()))
-        .map(|e| e.filename.to_string_lossy().into_owned())
-        .collect();
-    names.sort_by(|a, b| crate::fsys::natural_cmp(a, b));
-    if names.is_empty() {
-        return Err(fail());
-    }
-    let stamp = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let dir = dirs::cache_dir().unwrap_or_else(crate::vfs::temp_dir).join("filebrowser").join(format!("comic-{}-{stamp}", crate::vfs::pid()));
-    crate::fsys::private_dir(&dir);
-    let mut guard = DirGuard(Some(dir.clone()));
-    let keep: Vec<String> = if only_first { names[..1].to_vec() } else { names.clone() };
-    let mut cur = unrar::Archive::new(path).open_for_processing().map_err(|_| fail())?;
-    let mut total = 0u64;
-    let mut done = 0usize;
-    while let Some(h) = cur.read_header().map_err(|_| fail())? {
-        if cancel() {
-            return Err(fail());
-        }
-        let name = h.entry().filename.to_string_lossy().into_owned();
-        if let Some(i) = keep.iter().position(|n| *n == name).filter(|_| h.entry().is_file()) {
-            // una página que declara un tamaño absurdo (bomba de descompresión) se salta en vez de cargarla entera en memoria
-            if h.entry().unpacked_size > MAX_PAGE_BYTES {
-                cur = h.skip().map_err(|_| fail())?;
-                done += 1;
-                if done == keep.len() {
-                    break;
-                }
-                continue;
-            }
-            // unrar no da más de lo declarado; aun así se comprueba lo leído
-            let (data, next) = h.read().map_err(|_| fail())?;
-            if data.len() as u64 > MAX_PAGE_BYTES {
-                return Err(fail());
-            }
-            total += data.len() as u64;
-            if total > 1 << 30 {
-                return Err(fail());
-            }
-            let k = names.iter().position(|n| *n == keep[i]).unwrap_or(i);
-            let _ = crate::vfs::fs::write(dir.join(k.to_string()), data);
-            cur = next;
-            done += 1;
-            if done == keep.len() {
-                break;
-            }
-        } else {
-            cur = h.skip().map_err(|_| fail())?;
-        }
-    }
-    guard.0 = None;
-    Ok(Comic { src: Src::Dir(dir), names })
 }
 
 impl Comic {
@@ -166,7 +96,16 @@ impl Comic {
                 f.take(MAX_PAGE_BYTES).read_to_end(&mut v).map_err(|e| e.to_string())?;
                 Ok(v)
             }
-            Src::Dir(d) => crate::vfs::fs::read(d.join(page.to_string())).map_err(|e| e.to_string()),
+            Src::Lazy { archive, dir } => {
+                // ya extraída antes, o se extrae ahora (sólo esta página)
+                let at = dir.join(&name);
+                let at = if crate::archive::safe(Path::new(&name)) && crate::vfs::fs::metadata(&at).is_ok_and(|m| m.v_is_file()) {
+                    at
+                } else {
+                    crate::archive::read_entry(archive, &name, dir, MAX_PAGE_BYTES)?
+                };
+                crate::vfs::fs::read(at).map_err(|e| e.to_string())
+            }
         }
     }
 }
@@ -183,8 +122,18 @@ pub fn decode_bytes(bytes: Vec<u8>, width: u32) -> Option<Decoded> {
 pub fn decode_fit(bytes: Vec<u8>, w: u32, h: u32) -> Option<Decoded> {
     let (w, h) = (w.max(1), h.max(1));
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        if let Some(d) = decode_jpeg_from(Cursor::new(&bytes), w.max(64).min(h.max(64)), 1) {
-            return Some(d);
+        let o = crate::thumbs::exif_orientation_in(&bytes[..bytes.len().min(65536)]);
+        // el tope es del lado mayor: el que deja la imagen dentro de w×h (una tira de 800×4000 en
+        // 1200×8192 se queda como está, no en 240×1200); girada 90°, el recuadro también
+        let (bw, bh) = if o >= 5 { (h, w) } else { (w, h) };
+        let mut probe = jpeg_decoder::Decoder::new(Cursor::new(&bytes));
+        if let Some(info) = probe.read_info().ok().and_then(|_| probe.info()) {
+            let (w0, h0) = (info.width as f32, info.height as f32);
+            let s = (bw as f32 / w0).min(bh as f32 / h0).min(1.0);
+            let max = (w0.max(h0) * s).round().max(1.0) as u32;
+            if let Some(d) = decode_jpeg_from(Cursor::new(&bytes), max, o) {
+                return Some(d);
+            }
         }
     }
     let mut r = image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format().ok()?;
@@ -193,7 +142,10 @@ pub fn decode_fit(bytes: Vec<u8>, w: u32, h: u32) -> Option<Decoded> {
     lim.max_image_height = Some(32768);
     lim.max_alloc = Some(256 << 20);
     r.limits(lim);
-    let img = r.decode().ok()?;
+    let mut dec = r.into_decoder().ok()?;
+    let o = image::ImageDecoder::orientation(&mut dec).unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(dec).ok()?;
+    img.apply_orientation(o);
     let img = if img.width() > w || img.height() > h { img.resize(w, h, image::imageops::FilterType::Triangle) } else { img };
     let rgba = img.into_rgba8();
     Some(Decoded { w: rgba.width() as usize, h: rgba.height() as usize, rgba: rgba.into_raw() })

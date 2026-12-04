@@ -181,7 +181,7 @@ fn file() -> Option<PathBuf> {
 /// Lo que este proceso cargó o guardó por última vez (en el formato de `serialize`): con ello se
 /// sabe qué claves ha cambiado él y cuáles, al guardar, hay que respetar tal y como las dejó otra
 /// ventana (cada ventana es un proceso con su propia copia de los ajustes).
-static BASE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static BASE: crate::vfs::sync::Mutex<Option<String>> = crate::vfs::sync::Mutex::new(None);
 
 /// Claves que se repiten (una línea por elemento) y cuyos cambios de dos ventanas se suman
 /// elemento a elemento; el resto de grupos se sustituye entero por el de quien lo cambió.
@@ -244,7 +244,7 @@ fn merge_text(ours: &str, base: Option<&str>, disk: Option<&str>) -> String {
 /// Escritura atómica y duradera: temporal con nombre único junto al destino, fsync y `rename`.
 /// Bajo un cerrojo (`config.lock`) se relee el archivo y se combina con lo que este proceso cambió.
 #[cfg(not(target_arch = "wasm32"))]
-fn save_text_to(f: &std::path::Path, ours: &str, base: &std::sync::Mutex<Option<String>>) -> std::io::Result<()> {
+fn save_text_to(f: &std::path::Path, ours: &str, base: &crate::vfs::sync::Mutex<Option<String>>) -> std::io::Result<()> {
     use std::io::Write;
     let dir = f.parent().unwrap_or(std::path::Path::new("."));
     crate::vfs::fs::create_dir_all(dir)?;
@@ -278,6 +278,48 @@ fn save_text_to(f: &std::path::Path, ours: &str, base: &std::sync::Mutex<Option<
         *b = Some(ours.to_string());
     }
     r
+}
+
+/// Una ruta o un nombre en una línea `clave=valor`: los saltos de línea (que partirían la línea) y
+/// el propio `%` van como `%0A`, `%0D` y `%25`.
+fn esc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '%' => o.push_str("%25"),
+            '\n' => o.push_str("%0A"),
+            '\r' => o.push_str("%0D"),
+            c => o.push(c),
+        }
+    }
+    o
+}
+
+/// Lo contrario de `esc`; un `%` que no forma una de esas tres secuencias se deja tal cual (ajustes
+/// guardados por versiones anteriores).
+fn unesc(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let mut o = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(k) = rest.find('%') {
+        o.push_str(&rest[..k]);
+        let tail = &rest[k..];
+        let (rep, n) = if tail.starts_with("%25") {
+            ("%", 3)
+        } else if tail.starts_with("%0A") || tail.starts_with("%0a") {
+            ("\n", 3)
+        } else if tail.starts_with("%0D") || tail.starts_with("%0d") {
+            ("\r", 3)
+        } else {
+            ("%", 1)
+        };
+        o.push_str(rep);
+        rest = &tail[n..];
+    }
+    o.push_str(rest);
+    o
 }
 
 impl Config {
@@ -320,13 +362,13 @@ impl Config {
         for line in txt.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             match k {
-                "bookmark" => c.bookmarks.push(PathBuf::from(v)),
-                "fav_hidden" => c.fav_hidden.push(PathBuf::from(v)),
-                "fav_order" => c.fav_order.push(PathBuf::from(v)),
+                "bookmark" => c.bookmarks.push(PathBuf::from(unesc(v))),
+                "fav_hidden" => c.fav_hidden.push(PathBuf::from(unesc(v))),
+                "fav_order" => c.fav_order.push(PathBuf::from(unesc(v))),
                 "fav" => {
                     let l = c.favs.get_or_insert_with(Vec::new);
                     if l.len() < 1000 {
-                        l.push(PathBuf::from(v));
+                        l.push(PathBuf::from(unesc(v)));
                     }
                 }
                 "fav_label" => {
@@ -343,7 +385,7 @@ impl Config {
                 "folder_icons_os" => c.folder_icons_os = v != "0",
                 "recent" => {
                     if c.recent.len() < 40 {
-                        c.recent.push(PathBuf::from(v));
+                        c.recent.push(PathBuf::from(unesc(v)));
                     }
                 }
                 "clip_panel" => c.clip_panel = v != "0",
@@ -371,8 +413,11 @@ impl Config {
                 "theme_dark" => c.theme_dark = v.to_string(),
                 "ctheme" => {
                     // nombre|0/1|rrggbb,… (9 colores)
-                    let mut it = v.splitn(3, '|');
-                    if let (Some(n), Some(d), Some(cs)) = (it.next(), it.next(), it.next()) {
+                    // desde el final: el nombre puede llevar «|» (los colores y el 0/1 no)
+                    let mut it = v.rsplitn(3, '|');
+                    if let (Some(cs), Some(d), Some(n)) = (it.next(), it.next(), it.next()) {
+                        let n = unesc(n);
+                        let n = n.as_str();
                         let mut colors = [[0u8; 3]; 9];
                         let hex: Vec<&str> = cs.split(',').collect();
                         if hex.len() == 9 && !n.is_empty() {
@@ -424,12 +469,12 @@ impl Config {
                 k if k.starts_with("key.") => c.keys.push((k[4..].to_string(), v.to_string())),
                 "split_stack" => c.split_stack = v == "1",
                 "split_ratio" => c.split_ratio = v.parse().ok().filter(|x: &f32| x.is_finite()).unwrap_or(0.5f32).clamp(0.2, 0.8),
-                "split_dir" => c.split_dir = Some(PathBuf::from(v)),
-                "tab" => c.tabs.push(PathBuf::from(v)),
+                "split_dir" => c.split_dir = Some(PathBuf::from(unesc(v))),
+                "tab" => c.tabs.push(PathBuf::from(unesc(v))),
                 "tab2" => {
                     if let Some((i, p)) = v.split_once('=') {
                         if let Ok(i) = i.parse() {
-                            c.tabs2.push((i, PathBuf::from(p)));
+                            c.tabs2.push((i, PathBuf::from(unesc(p))));
                         }
                     }
                 }
@@ -437,7 +482,7 @@ impl Config {
                 "native_deco" => c.native_deco = v == "1",
                 "shell" => c.shell = v.to_string(),
                 "sys_term" => c.sys_term = v.to_string(),
-                "last_dir" => c.last_dir = Some(PathBuf::from(v)),
+                "last_dir" => c.last_dir = Some(PathBuf::from(unesc(v))),
                 "win" => {
                     if let Some((w, h)) = v.split_once('x') {
                         if let (Some(w), Some(h)) = (w.parse::<f32>().ok().filter(|x| x.is_finite()), h.parse::<f32>().ok().filter(|x| x.is_finite())) {
@@ -490,10 +535,35 @@ impl Config {
         let _ = self.try_save();
     }
 
+    /// Lo que hay que guardar, numerado: se toma en el hilo de la interfaz (es rápido) y se escribe
+    /// con `write_snapshot` en otro (el cerrojo y los `fsync` pueden tardar).
+    pub fn snapshot(&self) -> (u64, String) {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        (SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed), self.serialize())
+    }
+
+    /// Escribe una instantánea de `snapshot`; una más vieja que la última escrita se descarta (dos
+    /// guardados seguidos en hilos distintos no dejan en el disco el anterior).
+    pub fn write_snapshot(seq: u64, s: &str) -> Result<(), String> {
+        static LAST: crate::vfs::sync::Mutex<u64> = crate::vfs::sync::Mutex::new(0);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if seq <= *last {
+            return Ok(());
+        }
+        Self::write_text(s)?;
+        *last = seq;
+        Ok(())
+    }
+
     /// Guarda los ajustes. Sólo se escriben los grupos de claves que este proceso ha cambiado; los
     /// demás se conservan como estén en el disco (otra ventana puede haberlos cambiado).
     pub fn try_save(&self) -> Result<(), String> {
-        let s = self.serialize();
+        let (seq, s) = self.snapshot();
+        Self::write_snapshot(seq, &s)
+    }
+
+    fn write_text(s: &str) -> Result<(), String> {
+        let s = s.to_string();
         #[cfg(target_arch = "wasm32")]
         {
             let mut b = BASE.lock().unwrap_or_else(|e| e.into_inner());
@@ -518,15 +588,15 @@ impl Config {
         }
         let mut s = String::new();
         for b in &self.bookmarks {
-            s.push_str(&format!("bookmark={}\n", b.display().to_string().replace(['\n', '\r'], " ")));
+            s.push_str(&format!("bookmark={}\n", esc(&b.display().to_string())));
         }
         for (k, v) in [("fav_hidden", &self.fav_hidden), ("fav_order", &self.fav_order)] {
             for b in v {
-                s.push_str(&format!("{k}={}\n", b.display().to_string().replace(['\n', '\r'], " ")));
+                s.push_str(&format!("{k}={}\n", esc(&b.display().to_string())));
             }
         }
         for b in self.favs.iter().flatten() {
-            s.push_str(&format!("fav={}\n", b.display().to_string().replace(['\n', '\r'], " ")));
+            s.push_str(&format!("fav={}\n", esc(&b.display().to_string())));
         }
         for (p, l) in &self.fav_labels {
             s.push_str(&format!("fav_label={}\n", crate::favs::pair(p, l)));
@@ -544,12 +614,12 @@ impl Config {
         s.push_str(&format!("theme_dark={}\n", self.theme_dark.replace(['\n', '\r'], " ")));
         for th in &self.custom_themes {
             let hex: Vec<String> = th.colors.iter().map(|c| format!("{:02x}{:02x}{:02x}", c[0], c[1], c[2])).collect();
-            s.push_str(&format!("ctheme={}|{}|{}\n", th.name.replace(['\n', '\r'], " "), th.dark as u8, hex.join(",")));
+            s.push_str(&format!("ctheme={}|{}|{}\n", esc(&th.name), th.dark as u8, hex.join(",")));
         }
         s.push_str(&format!("sort={}\n", self.sort.as_str()));
         s.push_str(&format!("asc={}\n", self.asc as u8));
         if let Some(d) = self.last_dir.as_deref().and_then(portable) {
-            s.push_str(&format!("last_dir={}\n", d.display().to_string().replace(['\n', '\r'], " ")));
+            s.push_str(&format!("last_dir={}\n", esc(&d.display().to_string())));
         }
         s.push_str(&format!("sys_icons={}\n", self.sys_icons as u8));
         s.push_str(&format!("thumbs={}\n", self.thumbs_on as u8));
@@ -579,7 +649,7 @@ impl Config {
         s.push_str(&format!("col_view={}\n", self.col_view as u8));
         let mut seen = std::collections::HashSet::new();
         for r in self.recent.iter().filter_map(|r| portable(r)).filter(|r| seen.insert(r.clone())) {
-            s.push_str(&format!("recent={}\n", r.display().to_string().replace(['\n', '\r'], " ")));
+            s.push_str(&format!("recent={}\n", esc(&r.display().to_string())));
         }
         for (id, w) in &self.col_w {
             s.push_str(&format!("colw.{id}={w}\n"));
@@ -591,7 +661,7 @@ impl Config {
         s.push_str(&format!("split_stack={}\n", self.split_stack as u8));
         s.push_str(&format!("split_ratio={}\n", self.split_ratio));
         if let Some(d) = self.split_dir.as_deref().and_then(portable) {
-            s.push_str(&format!("split_dir={}\n", d.display().to_string().replace(['\n', '\r'], " ")));
+            s.push_str(&format!("split_dir={}\n", esc(&d.display().to_string())));
         }
         // una pestaña de un servidor ya desconectado no se puede guardar: se quita sin descolocar los
         // índices de `tab2` y `cur_tab`
@@ -605,14 +675,14 @@ impl Config {
                     }
                     idx.push(Some(kept));
                     kept += 1;
-                    s.push_str(&format!("tab={}\n", t.display().to_string().replace(['\n', '\r'], " ")));
+                    s.push_str(&format!("tab={}\n", esc(&t.display().to_string())));
                 }
                 None => idx.push(None),
             }
         }
         for (i, t) in &self.tabs2 {
             let (Some(Some(i)), Some(t)) = (idx.get(*i), portable(t)) else { continue };
-            s.push_str(&format!("tab2={}={}\n", i, t.display().to_string().replace(['\n', '\r'], " ")));
+            s.push_str(&format!("tab2={}={}\n", i, esc(&t.display().to_string())));
         }
         s.push_str(&format!("cur_tab={}\n", if self.tabs.is_empty() { self.cur_tab } else { cur }));
         s.push_str(&format!("native_deco={}\n", self.native_deco as u8));
@@ -697,7 +767,7 @@ mod save_tests {
                 let f = f.clone();
                 std::thread::spawn(move || {
                     // cada hilo es una ventana con su propia base
-                    let base = std::sync::Mutex::new(Some(initial.to_string()));
+                    let base = crate::vfs::sync::Mutex::new(Some(initial.to_string()));
                     let ours = format!("dark=1\nk{i}={i}\nbookmark=/a\nbookmark=/w{i}\n");
                     for _ in 0..5 {
                         save_text_to(&f, &ours, &base).unwrap();

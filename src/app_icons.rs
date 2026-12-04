@@ -344,7 +344,7 @@ impl App {
         if !e.is_dir() || self.vmode == VMode::Trash {
             return false;
         }
-        let path = self.cwd.join(&*e.name);
+        let path = e.path_in(&self.cwd);
         match self.folder_tex_at(&path) {
             Some(id) => {
                 p.image(id, r, UV, Color32::WHITE);
@@ -387,7 +387,7 @@ impl App {
             return None;
         };
         let (tx, rx) = channel();
-        let c = self.ctx.clone();
+        let c = crate::vfs::bg(&self.ctx);
         crate::vfs::thread::spawn(move || {
             let _ = tx.send(foldericons::list_theme_names(&dirs));
             c.request_repaint();
@@ -515,7 +515,7 @@ impl App {
                 if d.show_img {
                     ui.horizontal(|ui| {
                         ui.label(t("Ruta de la imagen"));
-                        let r = ui.add(egui::TextEdit::singleline(&mut d.img).hint_text("/…/icono.png").desired_width(f32::INFINITY));
+                        let r = ui.add(egui::TextEdit::singleline(&mut d.img).hint_text(t("/…/icono.png")).desired_width(f32::INFINITY));
                         if r.changed() {
                             let s = d.img.trim();
                             let p = PathBuf::from(s);

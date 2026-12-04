@@ -109,6 +109,18 @@ impl Document {
         Some((w, h))
     }
 
+    /// The document's outline (bookmarks).
+    pub fn outline(&self) -> Vec<crate::OutlineItem> {
+        super::nav::outline(&self.file, &self.pages)
+    }
+
+    /// The links on page `page`.
+    pub fn links(&self, page: usize) -> Vec<crate::Link> {
+        let Some(p) = self.pages.get(page) else { return Vec::new() };
+        let (m, w, h) = page_matrix(p);
+        super::nav::links(&self.file, &self.pages, page, m, (w, h))
+    }
+
     /// The text, lines and pictures of page `page`.
     pub fn text_page(&self, page: usize) -> Option<super::content::Page> {
         let p = self.pages.get(page)?;

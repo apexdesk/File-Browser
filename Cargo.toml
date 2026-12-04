@@ -23,13 +23,23 @@ path = "src/main.rs"
 selftest = []
 
 [dependencies]
-apex-view = { path = "apex-view" }
+# con los decodificadores de escaneos (JPEG 2000, JBIG2, CCITT): sin ellos, facturas, contratos y
+# libros escaneados se verían como páginas en blanco
+apex-view = { path = "apex-view", features = ["pdf-scans"] }
 dirs = "7.0.0"
 web-time = "1.1"
 eframe = { version = "0.36.2", default-features = false, features = ["glow", "default_fonts"] }
 egui = { version = "0.36.2", default-features = false }
 flate2 = "1.1.10"
-image = { version = "0.25.10", default-features = false, features = ["png", "gif", "webp", "bmp", "tiff", "ico"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "gif", "webp", "bmp", "tiff", "ico", "hdr", "exr"] }
+# JPEG XL en Rust puro (sin hilos propios: también compila para la web)
+jxl-oxide = { version = "0.12.6", default-features = false }
+# WOFF2 (fuentes web): Brotli y tablas transformadas
+wuff = { version = "0.2.10", default-features = false, features = ["brotli"] }
+# glTF: mallas comprimidas con Draco (KHR_draco_mesh_compression) y texturas KTX2
+draco-core = "2.5"
+ktx2 = "0.5"
+texture2ddecoder = "0.1.2"
 jpeg-decoder = "0.3.2"
 md-5 = "0.11.0"
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
@@ -39,7 +49,7 @@ skrifa = "0.44"
 sevenz-rust2 = { version = "0.24.0", default-features = false, features = ["util", "compress", "aes256"] }
 sha1 = "0.11.0"
 sha2 = "0.11.0"
-symphonia = { version = "0.5.4", default-features = false, features = ["mp3", "ogg", "vorbis", "flac", "wav", "aac", "isomp4", "alac", "pcm"] }
+symphonia = { version = "0.5.4", default-features = false, features = ["mp3", "ogg", "vorbis", "flac", "wav", "aac", "isomp4", "alac", "pcm", "aiff", "mkv", "adpcm"] }
 tar = "0.4.46"
 tiny-skia = { version = "0.12", default-features = false, features = ["std"] }
 vt100 = "0.16.2"
@@ -146,6 +156,6 @@ read-fonts = { path = "apex-view/vendor/read-fonts" }
 wasm-bindgen = "=0.2.128"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "HtmlInputElement", "FileList", "File", "Blob", "Location", "XmlHttpRequest", "XmlHttpRequestEventTarget", "XmlHttpRequestUpload", "ProgressEvent", "Event", "EventTarget", "Node", "HtmlElement", "Storage", "console"] }
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "HtmlInputElement", "FileList", "File", "Blob", "Location", "XmlHttpRequest", "XmlHttpRequestEventTarget", "XmlHttpRequestUpload", "ProgressEvent", "Event", "EventTarget", "Node", "HtmlElement", "Storage", "console", "Navigator", "HtmlMediaElement", "CssStyleDeclaration", "DomRect", "XmlHttpRequestResponseType", "Worker", "WorkerOptions", "WorkerType", "MessageEvent", "ErrorEvent"] }
 serde_json = "1"
 getrandom = { version = "0.3", features = ["wasm_js"] }

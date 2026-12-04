@@ -52,6 +52,7 @@ pub enum Cmd {
     MoveOther,
     GridView,
     ListView,
+    ColumnView,
     Theme,
     Search,
     Filter,
@@ -131,7 +132,7 @@ pub const ALL: &[Info] = &[
     c!(ToggleHidden, "hidden", "Ocultos", HIDDEN_KEY, true),
     c!(ToggleSidebar, "sidebar", "Barra lateral", "Ctrl+B", true),
     c!(PreviewPanel, "previewpanel", "Panel de vista previa", "F3", true),
-    c!(Terminal, "terminal", "Terminal", "F12", false),
+    c!(Terminal, "terminal", "Terminal", "F12", true),
     c!(TerminalHere, "terminalhere", "Terminal integrado aquí", "", true),
     c!(ToggleSplit, "split", "Vista dividida (dos paneles)", "F9", true),
     c!(SwitchPane, "switchpane", "Cambiar de panel", "Tab", true),
@@ -139,6 +140,7 @@ pub const ALL: &[Info] = &[
     c!(MoveOther, "moveother", "Mover al otro panel", "F7", true),
     c!(GridView, "grid", "Vista de cuadrícula", "", true),
     c!(ListView, "list", "Vista de lista", "", true),
+    c!(ColumnView, "columns", "Vista de columnas", "", true),
     c!(Theme, "theme", "Cambiar tema", "", true),
     c!(Search, "search", "Buscar en subcarpetas", "Ctrl+Shift+F", true),
     c!(Filter, "filter", "Filtrar carpeta", "Ctrl+F", true),
@@ -169,6 +171,16 @@ pub fn available(c: Cmd) -> bool {
         _ => true,
     }
 }
+
+/// ¿Sale en la paleta? «Ir al otro panel» hace lo mismo que «Cambiar de panel» (sólo cambia desde
+/// dónde funciona su atajo): en la paleta basta con uno.
+pub fn in_palette(c: Cmd) -> bool {
+    available(c) && c != Cmd::OtherPane
+}
+
+/// Atajos fijos además del configurable: sólo valen mientras el comando conserva su atajo de serie
+/// (si el usuario lo cambia o lo quita, el alias tampoco actúa). Salen en el editor de atajos.
+pub const ALIASES: &[(Cmd, &str)] = &[(Cmd::Redo, "Ctrl+Shift+Z"), (Cmd::Refresh, "Ctrl+R"), (Cmd::Up, "Alt+ArrowUp"), (Cmd::Terminal, "Ctrl+Backtick")];
 
 /// «Etiqueta (atajo)» para descripciones emergentes; sólo la etiqueta si el comando no tiene atajo.
 pub fn with_shortcut(label: &str, cmd: Cmd) -> String {
@@ -279,7 +291,7 @@ pub fn format(m: Modifiers, key: Key) -> String {
 // ---------------------------------------------------------------------------
 
 /// Atajos personalizados vigentes (copia de `Config::keys`: id del comando → atajo, "" = sin atajo).
-static USER_KEYS: std::sync::RwLock<Vec<(String, String)>> = std::sync::RwLock::new(Vec::new());
+static USER_KEYS: crate::vfs::sync::RwLock<Vec<(String, String)>> = crate::vfs::sync::RwLock::new(Vec::new());
 
 /// Publica los atajos personalizados para `spec`, `shortcut_text` y `conflict_for`. Llamar al cargar
 /// la configuración y cada vez que cambie `cfg.keys`.
@@ -330,7 +342,22 @@ pub fn same_binding(a: &str, b: &str) -> bool {
 /// Comando (distinto de `except`) que ya usa ese atajo con los atajos `keys`.
 pub fn conflict_in(spec: &str, keys: &[(String, String)], except: Option<Cmd>) -> Option<Cmd> {
     canon(spec)?;
-    ALL.iter().filter(|i| Some(i.cmd) != except).find(|i| same_binding(&spec_in(i.cmd, keys), spec)).map(|i| i.cmd)
+    ALL.iter().filter(|i| Some(i.cmd) != except).find(|i| same_binding(&spec_in(i.cmd, keys), spec)).map(|i| i.cmd).or_else(|| {
+        // un alias fijo que sigue activo también ocupa su combinación
+        ALIASES
+            .iter()
+            .filter(|(c, _)| Some(*c) != except && !keys.iter().any(|(k, _)| k == info(*c).id))
+            .find(|(_, a)| same_binding(a, spec))
+            .map(|(c, _)| *c)
+    })
+}
+
+/// Alias fijo de `cmd` que sigue activo con estos atajos (ver `ALIASES`).
+pub fn alias_in(cmd: Cmd, keys: &[(String, String)]) -> Option<&'static str> {
+    if keys.iter().any(|(k, _)| k == info(cmd).id) {
+        return None;
+    }
+    ALIASES.iter().find(|(c, _)| *c == cmd).map(|(_, a)| *a)
 }
 
 /// Comando que ya usa ese atajo (con los atajos publicados), para avisar en el editor de atajos.

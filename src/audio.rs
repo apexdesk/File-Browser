@@ -1,11 +1,13 @@
-//! Reproductor de audio integrado: `symphonia` decodifica (MP3, WAV, OGG/Vorbis, FLAC, AAC/M4A, ALAC)
-//! en un hilo y `cpal` saca el sonido por el dispositivo predeterminado. Sin dependencias externas.
-//! En Android todavía no hay salida de sonido.
+//! Reproductor de audio integrado: `symphonia` decodifica (MP3, WAV, AIFF, OGG/Vorbis, FLAC, AAC/M4A,
+//! ALAC, MKA/WebM con esos códecs, ADPCM) en un hilo y `cpal` saca el sonido por el dispositivo
+//! predeterminado (AAudio en Android). Lo que `symphonia` no decodifica (Opus, WMA, WavPack, APE,
+//! AC-3, AMR…) lo decodifica `ffmpeg` si está instalado. En la web no hay salida de sonido.
 #[allow(unused_imports)]
 use crate::vfs::{KindV as _, PathV as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use crate::vfs::sync::Mutex;
 use crate::thumbs::lock;
 use web_time::Instant;
 
@@ -17,8 +19,9 @@ use symphonia::core::meta::{MetadataOptions, StandardTagKey};
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
+/// ¿Se puede reproducir audio aquí? En la web no hay salida de sonido: sin controles que siempre fallan.
 pub fn supported() -> bool {
-    true
+    !cfg!(target_arch = "wasm32")
 }
 
 /// Datos de cabecera: duración, etiquetas y carátula.
@@ -76,7 +79,18 @@ fn cover_image(data: &[u8]) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
 }
 
+#[cfg_attr(any(target_arch = "wasm32", target_os = "android"), allow(unused_mut))]
 fn read_meta(path: &Path) -> Meta {
+    let mut m = read_meta_symphonia(path);
+    // lo que `symphonia` no abre (Opus, WMA…): al menos la duración, de `ffmpeg`
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    if m.duration <= 0.0 && crate::thumbs::have_ffmpeg() {
+        m.duration = crate::video::probe_duration(path);
+    }
+    m
+}
+
+fn read_meta_symphonia(path: &Path) -> Meta {
     let mut m = Meta::default();
     let Some(file) = crate::thumbs::open_regular(path) else { return m };
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -171,13 +185,15 @@ pub struct AudioPlayer {
     sess: Arc<Session>,
     base: f64,
     started: Option<Instant>,
+    /// volumen (0..=1, bits de un f32): se aplica al decodificar, sin reiniciar la pista
+    volume: Arc<AtomicU32>,
 }
 
 impl AudioPlayer {
     pub fn new(ctx: &egui::Context, path: &Path) -> AudioPlayer {
         let meta = Arc::new(Mutex::new(None));
         {
-            let (meta, p, ctx) = (meta.clone(), path.to_path_buf(), ctx.clone());
+            let (meta, p, ctx) = (meta.clone(), path.to_path_buf(), crate::vfs::bg(ctx));
             crate::thumbs::spawn_decoder("etiquetas de audio", move || {
                 let m = crate::thumbs::guarded(|| read_meta(&p)).unwrap_or_default();
                 *lock(&meta) = Some(m);
@@ -198,7 +214,16 @@ impl AudioPlayer {
             sess: Arc::new(Session::new()),
             base: 0.0,
             started: None,
+            volume: Arc::new(AtomicU32::new(1f32.to_bits())),
         }
+    }
+
+    pub fn volume(&self) -> f32 {
+        f32::from_bits(self.volume.load(Ordering::Relaxed))
+    }
+
+    pub fn set_volume(&self, v: f32) {
+        self.volume.store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
     pub fn playing(&self) -> bool {
@@ -223,10 +248,10 @@ impl AudioPlayer {
         let sess = Arc::new(Session::new());
         self.sess = sess.clone();
         let my = self.epoch.load(Ordering::SeqCst);
-        let (epoch, path, ctx) = (self.epoch.clone(), self.path.clone(), self.ctx.clone());
+        let (epoch, path, ctx, vol) = (self.epoch.clone(), self.path.clone(), crate::vfs::bg(&self.ctx), self.volume.clone());
         crate::thumbs::spawn_decoder("audio", move || {
             // un pánico del decodificador (p. ej. un FLAC roto) se muestra como error, no cierra la app
-            let r = crate::thumbs::guarded(|| run(&path, pos, &sess, &epoch, my))
+            let r = crate::thumbs::guarded(|| run(&path, pos, &sess, &epoch, my, &vol))
                 .unwrap_or_else(|| Err(crate::i18n::t("No se pudo reproducir el audio").to_string()));
             if let Err(e) = r {
                 *lock(&sess.error) = Some(e);
@@ -295,15 +320,83 @@ impl Drop for AudioPlayer {
     }
 }
 
-fn run(path: &Path, start: f64, sess: &Session, epoch: &AtomicU64, my: u64) -> Result<(), String> {
+/// Remuestreo con sinc enventanado (filtro paso bajo incluido al bajar la frecuencia: sin el
+/// solapamiento del lineal). Guarda los fotogramas que aún necesita entre un paquete y otro.
+struct Resampler {
+    ch: usize,
+    step: f64,
+    /// corte relativo a la frecuencia de entrada (≤ 0,5)
+    cut: f64,
+    pending: Vec<f32>,
+    pos: f64,
+}
+
+const TAPS: usize = 12;
+
+impl Resampler {
+    fn new(rate_in: u32, rate_out: u32, ch: usize) -> Resampler {
+        let step = rate_in as f64 / rate_out as f64;
+        // al bajar, el corte va a la mitad de la frecuencia de salida (algo por debajo)
+        let cut = 0.5 * (1.0 / step).min(1.0) * 0.94;
+        // ceros delante: el primer fotograma tiene «pasado»
+        Resampler { ch, step, cut, pending: vec![0.0; TAPS * ch], pos: TAPS as f64 }
+    }
+
+    fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        let ch = self.ch;
+        self.pending.extend_from_slice(input);
+        let n = self.pending.len() / ch;
+        let mut acc = vec![0.0f32; ch];
+        while (self.pos.floor() as usize) + TAPS < n {
+            let i0 = self.pos.floor() as isize;
+            let frac = self.pos - i0 as f64;
+            acc.iter_mut().for_each(|a| *a = 0.0);
+            let mut wsum = 0.0f64;
+            for k in -(TAPS as isize) + 1..=TAPS as isize {
+                let x = k as f64 - frac;
+                // sinc con ventana de Hann
+                let arg = 2.0 * self.cut * x;
+                let sinc = if arg.abs() < 1e-9 { 1.0 } else { (std::f64::consts::PI * arg).sin() / (std::f64::consts::PI * arg) };
+                let win = 0.5 + 0.5 * (std::f64::consts::PI * x / TAPS as f64).cos();
+                let w = sinc * win;
+                wsum += w;
+                let at = (i0 + k) as usize * ch;
+                for c in 0..ch {
+                    acc[c] += self.pending[at + c] * w as f32;
+                }
+            }
+            let g = if wsum.abs() > 1e-9 { (1.0 / wsum) as f32 } else { 1.0 };
+            out.extend(acc.iter().map(|a| a * g));
+            self.pos += self.step;
+        }
+        // se descarta lo que ya no hará falta
+        let drop = (self.pos.floor() as usize).saturating_sub(TAPS).min(n);
+        if drop > 0 {
+            self.pending.drain(..drop * ch);
+            self.pos -= drop as f64;
+        }
+    }
+}
+
+fn run(path: &Path, start: f64, sess: &Session, epoch: &AtomicU64, my: u64, volume: &AtomicU32) -> Result<(), String> {
     use std::collections::VecDeque;
     use symphonia::core::audio::SampleBuffer;
 
     let alive = || epoch.load(Ordering::SeqCst) == my;
-    let mut format = open_format(path)?;
-    let track = format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL).ok_or(crate::i18n::t("sin pista de audio"))?;
+    // formato o códec que `symphonia` no conoce: `ffmpeg`, si está
+    let fallback = |e: String| run_ffmpeg(path, start, sess, epoch, my, volume).map_err(|f| f.unwrap_or(e));
+    let mut format = match open_format(path) {
+        Ok(f) => f,
+        Err(e) => return fallback(e),
+    };
+    let Some(track) = format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL) else {
+        return fallback(crate::i18n::t("sin pista de audio").to_string());
+    };
     let (id, params) = (track.id, track.codec_params.clone());
-    let mut decoder = symphonia::default::get_codecs().make(&params, &DecoderOptions::default()).map_err(|e| e.to_string())?;
+    let mut decoder = match symphonia::default::get_codecs().make(&params, &DecoderOptions::default()) {
+        Ok(d) => d,
+        Err(e) => return fallback(e.to_string()),
+    };
     if start > 0.1 {
         let r = format.seek(SeekMode::Coarse, SeekTo::Time { time: Time::from(start), track_id: Some(id) });
         sess.from.store(seeked_secs(r, params.time_base, start).to_bits(), Ordering::Relaxed);
@@ -319,8 +412,8 @@ fn run(path: &Path, start: f64, sess: &Session, epoch: &AtomicU64, my: u64) -> R
     sess.rate.store(rate_out, Ordering::Relaxed);
     let high = rate_out as usize * ch_out / 2; // ~0,5 s de audio en cola
 
-    let mut sbuf: Option<SampleBuffer<f32>> = None;
-    let (mut carry, mut phase): (Option<Vec<f32>>, f64) = (None, 0.0);
+    let mut sbuf: Option<(SampleBuffer<f32>, symphonia::core::audio::SignalSpec)> = None;
+    let mut rs: Option<(u32, Resampler)> = None;
     let mut eof = false;
     while alive() {
         // mantiene `played` de la sesión al día con el contador del dispositivo
@@ -347,54 +440,40 @@ fn run(path: &Path, start: f64, sess: &Session, epoch: &AtomicU64, my: u64) -> R
         };
         let spec = *buf.spec();
         let (rate_in, ch_in) = (spec.rate, spec.channels.count().max(1));
-        if sbuf.is_none() {
-            sbuf = Some(SampleBuffer::<f32>::new(buf.capacity() as u64, spec));
+        // un paquete mayor que el primero (o con otro formato) necesita un búfer nuevo: con el de
+        // antes `copy_interleaved_ref` entraría en pánico
+        let need = buf.capacity() * ch_in;
+        if sbuf.as_ref().is_none_or(|(sb, sp)| sb.capacity() < need || *sp != spec) {
+            sbuf = Some((SampleBuffer::<f32>::new(buf.capacity() as u64, spec), spec));
         }
-        let sb = sbuf.as_mut().unwrap();
+        let sb = &mut sbuf.as_mut().unwrap().0;
         sb.copy_interleaved_ref(buf);
-        // canales de entrada -> canales de salida
+        // canales de entrada -> canales de salida, con el volumen
+        let vol = f32::from_bits(volume.load(Ordering::Relaxed)).clamp(0.0, 1.0);
         let src = sb.samples();
-        let mut frames: Vec<f32> = Vec::with_capacity(src.len() / ch_in * ch_out + ch_out);
-        if let Some(c) = carry.take() {
-            frames.extend_from_slice(&c);
-        }
-        let had_carry = !frames.is_empty();
+        let mut frames: Vec<f32> = Vec::with_capacity(src.len() / ch_in * ch_out);
         for f in src.chunks_exact(ch_in) {
             for o in 0..ch_out {
-                frames.push(map_channel(f, o, ch_out));
+                frames.push(map_channel(f, o, ch_out) * vol);
             }
         }
-        let n_frames = frames.len() / ch_out;
-        if n_frames == 0 {
+        if frames.is_empty() {
             continue;
         }
-        let mut out: Vec<f32> = Vec::new();
-        if rate_in == rate_out {
-            let skip = if had_carry { ch_out } else { 0 };
-            out.extend_from_slice(&frames[skip..]);
-            carry = None;
+        let out: Vec<f32> = if rate_in == rate_out {
+            frames
         } else {
-            // remuestreo lineal; el último fotograma pasa al siguiente paquete
             if rate_in < 1000 {
                 continue;
             }
-            let step = rate_in as f64 / rate_out as f64;
-            if !had_carry {
-                phase = 0.0;
+            // la frecuencia de la pista puede cambiar (raro): remuestreador nuevo
+            if rs.as_ref().is_none_or(|(r, _)| *r != rate_in) {
+                rs = Some((rate_in, Resampler::new(rate_in, rate_out, ch_out)));
             }
-            while (phase.floor() as usize) + 1 < n_frames {
-                let i = phase.floor() as usize;
-                let fr = (phase - i as f64) as f32;
-                for c in 0..ch_out {
-                    let a = frames[i * ch_out + c];
-                    let b = frames[(i + 1) * ch_out + c];
-                    out.push(a + (b - a) * fr);
-                }
-                phase += step;
-            }
-            carry = Some(frames[(n_frames - 1) * ch_out..].to_vec());
-            phase -= (n_frames - 1) as f64;
-        }
+            let mut o = Vec::with_capacity(frames.len() * rate_out as usize / rate_in as usize + 64);
+            rs.as_mut().unwrap().1.process(&frames, &mut o);
+            o
+        };
         if let Ok(mut q) = ring.lock() {
             q.extend(out);
         }
@@ -412,6 +491,143 @@ fn run(path: &Path, start: f64, sess: &Session, epoch: &AtomicU64, my: u64) -> R
     sess.played.store(played.load(Ordering::Relaxed), Ordering::Relaxed);
     drop(stream);
     Ok(())
+}
+
+/// Audio de un vídeo (decodificado por `ffmpeg`, sonando por `cpal`) que hace de reloj maestro:
+/// el vídeo enseña el fotograma que toca según lo que ya ha sonado, así imagen y sonido no se separan.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+pub(crate) struct AvClock {
+    sess: Arc<Session>,
+    epoch: Arc<AtomicU64>,
+    volume: Arc<AtomicU32>,
+}
+
+#[cfg_attr(target_os = "android", allow(dead_code))]
+impl AvClock {
+    /// Empieza a sonar desde `start`; `None` si no hay salida de audio posible.
+    pub(crate) fn start(ctx: &egui::Context, path: &Path, start: f64, volume: f32) -> Option<AvClock> {
+        if !supported() || cfg!(target_os = "android") {
+            return None;
+        }
+        let sess = Arc::new(Session::new());
+        let epoch = Arc::new(AtomicU64::new(0));
+        let vol = Arc::new(AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()));
+        let (s2, e2, v2, p, ctx) = (sess.clone(), epoch.clone(), vol.clone(), path.to_path_buf(), crate::vfs::bg(ctx));
+        crate::thumbs::spawn_decoder("audio del vídeo", move || {
+            let r = crate::thumbs::guarded(|| run_ffmpeg(&p, start, &s2, &e2, 0, &v2)).unwrap_or(Err(None));
+            if let Err(e) = r {
+                *lock(&s2.error) = e.or_else(|| Some(String::new()));
+            }
+            s2.ended.store(true, Ordering::SeqCst);
+            ctx.request_repaint();
+        });
+        Some(AvClock { sess, epoch, volume: vol })
+    }
+
+    /// Segundos que ya han sonado desde el arranque; `None` mientras aún no suena nada.
+    pub(crate) fn elapsed(&self) -> Option<f64> {
+        let (n, rate) = (self.sess.played.load(Ordering::Relaxed), self.sess.rate.load(Ordering::Relaxed));
+        (n > 0 && rate > 0).then(|| n as f64 / rate as f64)
+    }
+
+    /// El audio ya no avanza (terminó, falló o el archivo no tiene sonido).
+    pub(crate) fn ended(&self) -> bool {
+        self.sess.ended.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_volume(&self, v: f32) {
+        self.volume.store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+}
+
+impl Drop for AvClock {
+    fn drop(&mut self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Reproduce con `ffmpeg` decodificando a PCM (f32, ya a la frecuencia y canales del dispositivo).
+/// `Err(None)`: no hay `ffmpeg` (vale el error de `symphonia`).
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+fn run_ffmpeg(path: &Path, start: f64, sess: &Session, epoch: &AtomicU64, my: u64, volume: &AtomicU32) -> Result<(), Option<String>> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    if !crate::thumbs::have_ffmpeg() {
+        return Err(None);
+    }
+    let alive = || epoch.load(Ordering::SeqCst) == my;
+    let ring: Arc<Mutex<std::collections::VecDeque<f32>>> = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let played = Arc::new(AtomicU64::new(0));
+    let (stream, rate_out, ch_out) = open_out(&ring, &played).map_err(Some)?;
+    sess.rate.store(rate_out, Ordering::Relaxed);
+    sess.from.store(start.max(0.0).to_bits(), Ordering::Relaxed);
+    let mut c = Command::new("ffmpeg");
+    crate::video::quiet(&mut c).args(["-v", "error", "-nostdin", "-protocol_whitelist", "file,pipe"]);
+    if start > 0.1 {
+        c.args(["-ss", &format!("{start:.3}")]);
+    }
+    c.arg("-i").arg(path);
+    c.args(["-vn", "-f", "f32le", "-acodec", "pcm_f32le", "-ac", &ch_out.to_string(), "-ar", &rate_out.to_string(), "-"]);
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = c.spawn().map_err(|e| Some(e.to_string()))?;
+    let mut out = child.stdout.take().ok_or(None)?;
+    let err_pipe = child.stderr.take();
+    // los errores de ffmpeg, para mostrarlos si no sale nada
+    let errs = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        if let Some(mut e) = err_pipe {
+            let _ = (&mut e).take(64 * 1024).read_to_end(&mut v);
+        }
+        v
+    });
+    let high = rate_out as usize * ch_out / 2;
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut carry: Vec<u8> = Vec::new();
+    let mut got_any = false;
+    let mut eof = false;
+    while alive() {
+        sess.played.store(played.load(Ordering::Relaxed), Ordering::Relaxed);
+        if ring.lock().map(|q| q.len()).unwrap_or(0) > high {
+            crate::vfs::thread::sleep(std::time::Duration::from_millis(15));
+            continue;
+        }
+        let n = match out.read(&mut buf) {
+            Ok(0) | Err(_) => {
+                eof = true;
+                break;
+            }
+            Ok(n) => n,
+        };
+        got_any = true;
+        carry.extend_from_slice(&buf[..n]);
+        let whole = carry.len() / 4 * 4;
+        let vol = f32::from_bits(volume.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+        let samples: Vec<f32> = carry[..whole].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) * vol).collect();
+        carry.drain(..whole);
+        if let Ok(mut q) = ring.lock() {
+            q.extend(samples);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let msg = String::from_utf8_lossy(&errs.join().unwrap_or_default()).trim().lines().last().unwrap_or("").to_string();
+    if eof && !got_any {
+        return Err(Some(if msg.is_empty() { crate::i18n::t("No se pudo reproducir el audio").to_string() } else { msg }));
+    }
+    if eof {
+        while alive() && ring.lock().map(|q| !q.is_empty()).unwrap_or(false) {
+            sess.played.store(played.load(Ordering::Relaxed), Ordering::Relaxed);
+            crate::vfs::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    sess.played.store(played.load(Ordering::Relaxed), Ordering::Relaxed);
+    drop(stream);
+    Ok(())
+}
+
+#[cfg(any(target_arch = "wasm32", target_os = "android"))]
+fn run_ffmpeg(_: &Path, _: f64, _: &Session, _: &AtomicU64, _: u64, _: &AtomicU32) -> Result<(), Option<String>> {
+    Err(None)
 }
 
 /// Muestra del canal de salida `o` a partir de un fotograma de entrada.
@@ -495,13 +711,14 @@ where
     dev.build_output_stream(
         conf,
         move |data: &mut [T], _| {
-            let mut n = 0;
-            if let Ok(mut q) = ring.try_lock() {
-                n = data.len().min(q.len());
-                for (o, s) in data.iter_mut().zip(q.drain(..n)) {
-                    *o = T::from_sample(s);
-                }
+            // el decodificador sólo retiene la cola lo que tarda en añadir un paquete ya preparado
+            // (microsegundos): esperar ese momento es mejor que dar un hueco de silencio
+            let mut q = ring.lock().unwrap_or_else(|e| e.into_inner());
+            let n = data.len().min(q.len());
+            for (o, s) in data.iter_mut().zip(q.drain(..n)) {
+                *o = T::from_sample(s);
             }
+            drop(q);
             for o in &mut data[n..] {
                 *o = T::EQUILIBRIUM;
             }

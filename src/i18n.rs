@@ -198,6 +198,7 @@ fn fill(tpl: &str, args: &[&dyn Display]) -> String {
 // Fuentes para CJK (egui sólo trae latín/cirílico/griego)
 // ---------------------------------------------------------------------------
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn cjk_font(lang: &str) -> Option<(Vec<u8>, u32)> {
     let mut cands: Vec<(String, u32)> = Vec::new();
     let (noto_idx, win, mac): (u32, &[&str], &[&str]) = match lang {
@@ -250,17 +251,34 @@ fn cjk_font(lang: &str) -> Option<(Vec<u8>, u32)> {
     None
 }
 
-/// Instala la fuente de respaldo CJK si el idioma la necesita. Devuelve `false` si no se encontró.
+/// Instala la fuente de respaldo CJK. Con la interfaz en chino, japonés o coreano es la de ese idioma;
+/// con cualquier otro también se pone una (la china), para que los nombres de archivo y las vistas
+/// previas con caracteres CJK no salgan como «□□□». Buscarla (`fc-match`) y leerla (10–30 MB) se
+/// hace en un hilo: la interfaz arranca con las fuentes de serie y la de respaldo llega después.
+/// Devuelve `true`: el aviso de que falta va a la consola desde el hilo.
 pub fn install_fonts(ctx: &egui::Context, lang_idx: usize) -> bool {
+    static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let code = LANGS[lang_idx.min(LANGS.len() - 1)].0;
-    // sin CJK, las fuentes por defecto de egui ya están puestas: no se reconstruyen
-    if !matches!(code, "zh" | "ja" | "ko") {
-        return true;
+    let cjk_ui = matches!(code, "zh" | "ja" | "ko");
+    // en el navegador no hay fuentes del sistema que leer (y un hilo no es tal: se haría aquí)
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (ctx, cjk_ui, &GEN);
+        true
     }
-    let mut defs = egui::FontDefinitions::default();
-    let mut ok = true;
-    if matches!(code, "zh" | "ja" | "ko") {
-        match cjk_font(code) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+    let want = if cjk_ui { code } else { "zh" };
+    let g = GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    let ctx = ctx.clone();
+    let _ = std::thread::Builder::new().name("fb-fonts".into()).spawn(move || {
+        let font = cjk_font(want);
+        // otro cambio de idioma después de este: manda el último
+        if GEN.load(std::sync::atomic::Ordering::Acquire) != g {
+            return;
+        }
+        let mut defs = egui::FontDefinitions::default();
+        match font {
             Some((bytes, idx)) => {
                 let mut fd = egui::FontData::from_owned(bytes);
                 fd.index = idx;
@@ -269,11 +287,14 @@ pub fn install_fonts(ctx: &egui::Context, lang_idx: usize) -> bool {
                     defs.families.entry(fam).or_default().push("cjk".into());
                 }
             }
-            None => ok = false,
+            None if cjk_ui => eprintln!("aviso: no se encontró una fuente CJK del sistema"),
+            None => return,
         }
+        ctx.set_fonts(defs);
+        ctx.request_repaint();
+    });
+    true
     }
-    ctx.set_fonts(defs);
-    ok
 }
 
 #[cfg(test)]

@@ -3,7 +3,8 @@
 use crate::vfs::{KindV as _, PathV as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AO};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use crate::vfs::sync::Mutex;
 
 /// Profundidad máxima que se conserva (anillos del gráfico).
 pub const DEPTH: usize = 4;
@@ -42,7 +43,7 @@ struct Ctx {
     partial: Arc<AtomicBool>,
     /// (archivos, instante límite); `None` = sin límite
     budget: Option<(u64, web_time::Instant)>,
-    egui: egui::Context,
+    egui: crate::vfs::Ctx,
     #[cfg(unix)]
     dev: u64,
 }
@@ -63,13 +64,13 @@ pub fn start(path: PathBuf, ctx: &egui::Context, limited: bool) -> Scan {
         cancel: scan.cancel.clone(),
         partial: scan.partial.clone(),
         budget: (limited || crate::vfs::WEB).then(|| (200_000, web_time::Instant::now() + std::time::Duration::from_secs(10))),
-        egui: ctx.clone(),
+        egui: crate::vfs::bg(ctx),
         // se rellena en el hilo: `metadata` sobre un montaje de red caído bloquearía la interfaz
         #[cfg(unix)]
         dev: 0,
     };
     let (done, result) = (scan.done.clone(), scan.result.clone());
-    crate::vfs::thread::spawn(move || {
+    crate::vfs::spawn_bg(move || {
         #[cfg(unix)]
         let c = {
             use std::os::unix::fs::MetadataExt;
@@ -133,6 +134,9 @@ fn scan_bfs(root: &Path, name: String, c: &Ctx) -> Node {
     let mut level: Vec<(usize, PathBuf)> = vec![(0, root.to_path_buf())];
     let mut depth = 0usize;
     let mut cut = false;
+    // enlaces duros: un archivo con varios nombres ocupa el disco una sola vez
+    #[cfg(unix)]
+    let mut seen_inodes: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
     'outer: while !level.is_empty() {
         let mut next: Vec<(usize, PathBuf)> = Vec::new();
         for (idx, dir) in level {
@@ -141,7 +145,12 @@ fn scan_bfs(root: &Path, name: String, c: &Ctx) -> Node {
                 break 'outer;
             }
             let Ok(rd) = crate::vfs::fs::read_dir(&dir) else { continue };
-            for e in rd.flatten() {
+            for (i, e) in rd.flatten().enumerate() {
+                // una carpeta con millones de entradas no impide parar
+                if i % 256 == 255 && c.stop() {
+                    cut = true;
+                    break 'outer;
+                }
                 let Ok(ft) = e.file_type() else { continue };
                 let n = e.file_name().to_string_lossy().into_owned();
                 if ft.v_is_dir() {
@@ -158,7 +167,16 @@ fn scan_bfs(root: &Path, name: String, c: &Ctx) -> Node {
                     arena[idx].kids.push(k);
                     next.push((k, e.path()));
                 } else {
-                    let sz = e.metadata().map(|m| file_size(&m)).unwrap_or(0);
+                    let md = e.metadata();
+                    #[cfg(unix)]
+                    let dup = md.as_ref().is_ok_and(|m| {
+                        use std::os::unix::fs::MetadataExt;
+                        m.nlink() > 1 && !seen_inodes.insert((m.dev(), m.ino()))
+                    });
+                    #[cfg(not(unix))]
+                    let dup = false;
+                    // la segunda vez que aparece un enlace duro no suma (ya está contado)
+                    let sz = if dup { 0 } else { md.map(|m| file_size(&m)).unwrap_or(0) };
                     c.bytes.fetch_add(sz, AO::Relaxed);
                     let cnt = c.files.fetch_add(1, AO::Relaxed);
                     if cnt % 2000 == 0 {
@@ -278,7 +296,7 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             partial: Arc::new(AtomicBool::new(false)),
             budget: None,
-            egui: egui::Context::default(),
+            egui: crate::vfs::bg(&egui::Context::default()),
             #[cfg(unix)]
             dev: {
                 use std::os::unix::fs::MetadataExt;

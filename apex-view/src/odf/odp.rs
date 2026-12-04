@@ -132,7 +132,7 @@ impl Doc {
             s.shapes_in(m, true, 0);
         }
         s.shapes_in(slide, false, 0);
-        Page { width: w, height: h, background: Some(Rgba::WHITE), items: s.items, text: s.text }
+        Page { width: w, height: h, background: Some(Rgba::WHITE), items: s.items, text: s.text, clipped: false }
     }
 
     pub fn render(&mut self, n: usize, width: u32, cancel: &dyn Fn() -> bool) -> Result<Image, Error> {

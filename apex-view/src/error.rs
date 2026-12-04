@@ -5,6 +5,8 @@ use std::fmt;
 pub enum Error {
     /// The file is protected with a password.
     Encrypted,
+    /// The password given to open it is not the right one.
+    WrongPassword,
     /// Not a format this build reads (or a feature of it left out).
     Unsupported,
     /// The file is damaged or not what its name says.
@@ -22,6 +24,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Error::Encrypted => f.write_str("the file is protected with a password"),
+            Error::WrongPassword => f.write_str("the password is not correct"),
             Error::Unsupported => f.write_str("the file's format is not supported"),
             Error::Malformed(m) => write!(f, "the file is damaged: {m}"),
             Error::TooLarge => f.write_str("the file is too large to show"),

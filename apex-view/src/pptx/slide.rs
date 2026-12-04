@@ -213,7 +213,7 @@ pub(crate) fn page(pkg: &Package, part: &str, size: (f32, f32), fonts: &mut Font
     if let Some(c) = bg.filter(|c| *c != Rgba::WHITE) {
         items.insert(0, Item::Rect { x: 0.0, y: 0.0, w, h, color: c });
     }
-    Ok(Page { width: w, height: h, background: Some(Rgba::WHITE), items, text: std::mem::take(&mut s.text) })
+    Ok(Page { width: w, height: h, background: Some(Rgba::WHITE), items, text: std::mem::take(&mut s.text), clipped: false })
 }
 
 struct Chain<'a> {

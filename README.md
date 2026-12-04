@@ -45,14 +45,21 @@ The file manager itself, compiled to WebAssembly and drawn on a canvas, runs in 
 served by `filebrowser-server` (the `server/` crate), which shares the folders you choose over HTTP. Nothing is
 reimplemented: the browser runs the same code as the desktop app, reading files from the server.
 
-Build once (needs the `wasm32-unknown-unknown` target and `wasm-bindgen-cli` 0.2.128):
+Build once (needs the `wasm32-unknown-unknown` target, the `rust-src` component and `wasm-bindgen-cli` 0.2.128):
 
 ```sh
 rustup target add wasm32-unknown-unknown
+rustup component add rust-src                 # for the multithreaded build (see below)
 cargo install wasm-bindgen-cli --version 0.2.128
 ./server/build-web.sh                         # compiles the app to WebAssembly into server/webui/
 cargo build --release -p filebrowser-server   # embeds it in the server binary
 ```
+
+The script builds two variants. The multithreaded one runs searches, duplicates, thumbnails, previews, copies
+and folder watching in Web Workers, so the page never freezes; browsers only allow it on an isolated page, that
+is, over HTTPS (`--tls`) or on `localhost`. Elsewhere (plain HTTP on the local network) the page uses the
+single-threaded variant automatically. `WEB_THREADS=0 ./server/build-web.sh` builds only the latter, and
+appending `?nothreads` to the app address forces it.
 
 Run it and open the printed link (it contains a secret token that only exists while the server runs):
 

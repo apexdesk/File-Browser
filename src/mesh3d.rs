@@ -19,6 +19,8 @@ pub struct Mesh {
     pub size: [f32; 3],
     /// materiales y texturas (sólo glTF); el visor por GPU los usa, el software dibuja `tris` en plano
     pub pbr: Option<std::sync::Arc<crate::pbr::Pbr>>,
+    /// color de cada triángulo (OBJ con materiales o colores de vértice, PLY con color), si lo tiene
+    pub colors: Option<Vec<[u8; 3]>>,
 }
 
 impl Mesh {
@@ -26,7 +28,59 @@ impl Mesh {
         self.tris.len() / 9
     }
 
+    /// ¿Tiene animación (glTF)?
+    pub fn animated(&self) -> bool {
+        self.pbr.as_ref().is_some_and(|p| p.anim.is_some())
+    }
+
+    /// La malla en el instante `time` de su animación, para el dibujo por software (triángulos planos,
+    /// con el mismo centro y tamaño que en reposo para que la vista no salte). `None` si no se anima.
+    pub fn posed(&self, time: f32) -> Option<Mesh> {
+        use crate::pbr::{Pose, STRIDE};
+        let p = self.pbr.as_deref()?;
+        let anim = p.anim.as_ref()?;
+        let mut tris = Vec::with_capacity(self.tris.len());
+        for (pose, pr) in anim.poses(time, &p.prims).iter().zip(&p.prims) {
+            let pos = |i: usize| -> [f32; 3] {
+                match pose {
+                    Pose::Verts(v) => [v[i * 6], v[i * 6 + 1], v[i * 6 + 2]],
+                    Pose::Rigid(m) => {
+                        let q = &pr.verts[i * STRIDE..i * STRIDE + 3];
+                        [
+                            m[0] * q[0] + m[4] * q[1] + m[8] * q[2] + m[12],
+                            m[1] * q[0] + m[5] * q[1] + m[9] * q[2] + m[13],
+                            m[2] * q[0] + m[6] * q[1] + m[10] * q[2] + m[14],
+                        ]
+                    }
+                }
+            };
+            let nv = pr.verts.len() / STRIDE;
+            for t in pr.indices.chunks_exact(3) {
+                if t.iter().any(|&i| i as usize >= nv) {
+                    continue;
+                }
+                for &i in t {
+                    tris.extend_from_slice(&pos(i as usize));
+                }
+            }
+        }
+        Some(Mesh { tris, center: self.center, radius: self.radius, size: self.size, pbr: None, colors: None })
+    }
+
     fn finish(tris: Vec<f32>) -> Result<Mesh, String> {
+        Mesh::finish_c(tris, Vec::new())
+    }
+
+    /// Como `finish`, con el color de cada triángulo (vacío o todos iguales al neutro: sin color).
+    fn finish_c(tris: Vec<f32>, colors: Vec<[u8; 3]>) -> Result<Mesh, String> {
+        let mut m = Mesh::finish_raw(tris)?;
+        if colors.len() == m.count() && colors.iter().any(|c| *c != colors[0] || *c != NEUTRAL) {
+            m.colors = Some(colors);
+        }
+        Ok(m)
+    }
+
+    fn finish_raw(tris: Vec<f32>) -> Result<Mesh, String> {
         if tris.len() < 9 {
             return Err(crate::i18n::t("sin geometría").into());
         }
@@ -43,8 +97,34 @@ impl Mesh {
         let center = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
         let size = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
         let radius = ((size[0] * size[0] + size[1] * size[1] + size[2] * size[2]).sqrt() / 2.0).max(1e-6);
-        Ok(Mesh { tris, center, radius, size, pbr: None })
+        Ok(Mesh { tris, center, radius, size, pbr: None, colors: None })
     }
+}
+
+/// Color de un triángulo sin color propio (gris claro: el tema pone el suyo si nada lo tiene).
+const NEUTRAL: [u8; 3] = [200, 200, 200];
+
+fn rgb01(r: f32, g: f32, b: f32) -> [u8; 3] {
+    [(r.clamp(0.0, 1.0) * 255.0).round() as u8, (g.clamp(0.0, 1.0) * 255.0).round() as u8, (b.clamp(0.0, 1.0) * 255.0).round() as u8]
+}
+
+/// Colores difusos (`Kd`) de los materiales de un .mtl.
+fn read_mtl(path: &Path) -> std::collections::HashMap<String, [u8; 3]> {
+    let mut out = std::collections::HashMap::new();
+    let Some(f) = crate::thumbs::open_regular(path) else { return out };
+    let mut cur: Option<String> = None;
+    for line in BufReader::new(f.take(16 << 20)).lines().map_while(Result::ok) {
+        let l = line.trim();
+        if let Some(n) = l.strip_prefix("newmtl ") {
+            cur = Some(n.trim().to_string());
+        } else if let (Some(rest), Some(name)) = (l.strip_prefix("Kd "), &cur) {
+            let v: Vec<f32> = rest.split_whitespace().take(3).filter_map(|x| x.parse().ok()).collect();
+            if v.len() == 3 && out.len() < 10_000 {
+                out.insert(name.clone(), rgb01(v[0], v[1], v[2]));
+            }
+        }
+    }
+    out
 }
 
 pub fn is_mesh_ext(ext: &str) -> bool {
@@ -60,7 +140,7 @@ pub fn load(path: &Path) -> Result<Mesh, String> {
     let f = crate::thumbs::open_regular(path).ok_or(crate::i18n::t("no es un archivo normal"))?;
     match ext.as_str() {
         "stl" => load_stl(f, len),
-        "obj" => load_obj(f),
+        "obj" => load_obj(f, path.parent()),
         "ply" => load_ply(f),
         "glb" | "gltf" => load_gltf(path),
         "3mf" => load_3mf(path),
@@ -122,21 +202,37 @@ fn load_stl(f: crate::vfs::fs::File, len: u64) -> Result<Mesh, String> {
     Mesh::finish(tris)
 }
 
-fn load_obj(f: crate::vfs::fs::File) -> Result<Mesh, String> {
+fn load_obj(f: crate::vfs::fs::File, dir: Option<&Path>) -> Result<Mesh, String> {
     let r = BufReader::with_capacity(1 << 20, f);
     let mut verts: Vec<[f32; 3]> = Vec::new();
+    // color de vértice («v x y z r g b», extensión muy extendida)
+    let mut vcols: Vec<Option<[u8; 3]>> = Vec::new();
     let mut tris: Vec<f32> = Vec::new();
+    let mut colors: Vec<[u8; 3]> = Vec::new();
+    let mut mats: std::collections::HashMap<String, [u8; 3]> = std::collections::HashMap::new();
+    let mut cur: Option<[u8; 3]> = None;
     for line in r.lines() {
         let Ok(line) = line else { break };
         let l = line.trim_start();
         if let Some(rest) = l.strip_prefix("v ") {
-            let v: Vec<f32> = rest.split_whitespace().take(3).filter_map(|x| x.parse().ok()).collect();
-            if v.len() == 3 {
+            let v: Vec<f32> = rest.split_whitespace().take(6).filter_map(|x| x.parse().ok()).collect();
+            if v.len() >= 3 {
                 if verts.len() >= MAX_VERTS {
                     return Err(crate::i18n::t("demasiados vértices").into());
                 }
                 verts.push([v[0], v[1], v[2]]);
+                vcols.push((v.len() == 6).then(|| rgb01(v[3], v[4], v[5])));
             }
+        } else if let Some(rest) = l.strip_prefix("mtllib ") {
+            // materiales junto al .obj (sólo su color difuso)
+            if let Some(d) = dir {
+                let name = rest.trim();
+                if !name.contains("..") {
+                    mats.extend(read_mtl(&d.join(name)));
+                }
+            }
+        } else if let Some(rest) = l.strip_prefix("usemtl ") {
+            cur = mats.get(rest.trim()).copied();
         } else if let Some(rest) = l.strip_prefix("f ") {
             let idx: Vec<usize> = rest
                 .split_whitespace()
@@ -149,28 +245,38 @@ fn load_obj(f: crate::vfs::fs::File) -> Result<Mesh, String> {
                 })
                 .collect();
             for w in 1..idx.len().saturating_sub(1) {
-                for &i in &[idx[0], idx[w], idx[w + 1]] {
+                let tri = [idx[0], idx[w], idx[w + 1]];
+                for &i in &tri {
                     tris.extend_from_slice(&verts[i]);
                 }
+                // el del material; si no, la media de los colores de sus vértices
+                let vc: Vec<[u8; 3]> = tri.iter().filter_map(|&i| vcols[i]).collect();
+                let c = cur.or_else(|| (vc.len() == 3).then(|| [0, 1, 2].map(|k| ((vc[0][k] as u16 + vc[1][k] as u16 + vc[2][k] as u16) / 3) as u8)));
+                colors.push(c.unwrap_or(NEUTRAL));
             }
             if tris.len() / 9 > MAX_TRIS {
                 return Err(crate::i18n::t("demasiados triángulos").into());
             }
         }
     }
-    Mesh::finish(tris)
+    Mesh::finish_c(tris, colors)
 }
 
 /// Dibuja el modelo en un búfer RGBA de `w`×`h`. `full` = todos los triángulos (si no, se aligera
 /// mientras se arrastra).
-pub fn render(m: &Mesh, yaw: f32, pitch: f32, zoom: f32, w: usize, h: usize, bg: [u8; 3], base: [u8; 3], full: bool) -> Vec<u8> {
+/// `pan`: desplazamiento de la vista en fracciones del lado menor; `persp`: con perspectiva.
+#[allow(clippy::too_many_arguments)]
+pub fn render(m: &Mesh, yaw: f32, pitch: f32, zoom: f32, pan: [f32; 2], persp: bool, w: usize, h: usize, bg: [u8; 3], base: [u8; 3], full: bool) -> Vec<u8> {
     let n_tris = m.count();
     let ss = if n_tris < 60_000 && w * h <= 700_000 { 2 } else { 1 };
     let (rw, rh) = (w * ss, h * ss);
     let (sy, cy) = yaw.sin_cos();
     let (sp, cp) = pitch.sin_cos();
     let scale = 0.9 * (rw.min(rh) as f32) / (2.0 * m.radius) * zoom;
-    let (cx, cyy) = (rw as f32 / 2.0, rh as f32 / 2.0);
+    let side = rw.min(rh) as f32;
+    let (cx, cyy) = (rw as f32 / 2.0 + pan[0] * side, rh as f32 / 2.0 - pan[1] * side);
+    // perspectiva: lo lejano (profundidad positiva) se encoge
+    let k_persp = if persp { 0.6 / (1.5 * m.radius) } else { 0.0 };
     // rotación: guiñada alrededor de Z y luego inclinación; (x, arriba, profundidad)
     let rot = |p: [f32; 3]| -> [f32; 3] {
         let (x, y, zz) = (p[0] - m.center[0], p[1] - m.center[1], p[2] - m.center[2]);
@@ -188,6 +294,7 @@ pub fn render(m: &Mesh, yaw: f32, pitch: f32, zoom: f32, w: usize, h: usize, bg:
     let mut t = first * step;
     while t < n_tris {
         let d = &m.tris[t * 9..t * 9 + 9];
+        let ti = t;
         t += step * threads;
         let a = rot([d[0], d[1], d[2]]);
         let b = rot([d[3], d[4], d[5]]);
@@ -200,8 +307,12 @@ pub fn render(m: &Mesh, yaw: f32, pitch: f32, zoom: f32, w: usize, h: usize, bg:
         nrm = [nrm[0] / len, nrm[1] / len, nrm[2] / len];
         let lit = (dot(nrm, l1).abs() * 0.75 + dot(nrm, l2).abs() * 0.25).min(1.0);
         let k = 0.22 + 0.78 * lit;
+        let base = m.colors.as_ref().and_then(|c| c.get(ti)).copied().unwrap_or(base);
         let shade = [(base[0] as f32 * k) as u8, (base[1] as f32 * k) as u8, (base[2] as f32 * k) as u8];
-        let p = |v: [f32; 3]| (cx + v[0] * scale, cyy - v[1] * scale, v[2]);
+        let p = |v: [f32; 3]| {
+            let wv = (1.0 + v[2] * k_persp).max(0.05);
+            (cx + v[0] * scale / wv, cyy - v[1] * scale / wv, v[2])
+        };
         let (x0, y0, z0) = p(a);
         let (x1, y1, z1) = p(b);
         let (x2, y2, z2) = p(c);
@@ -295,6 +406,32 @@ fn norm(a: [f32; 3]) -> [f32; 3] {
 
 #[cfg(test)]
 mod tests {
+
+    /// Textura KTX2 sin comprimir (RGBA8, 2×2): se lee tal cual.
+    #[test]
+    fn lee_ktx2_rgba() {
+        let px: Vec<u8> = (0..16).collect();
+        let mut f = vec![0xAB, b'K', b'T', b'X', b' ', b'2', b'0', 0xBB, 0x0D, 0x0A, 0x1A, 0x0A];
+        for v in [37u32, 1, 2, 2, 0, 0, 1, 1, 0] {
+            f.extend(v.to_le_bytes());
+        }
+        // índice: DFD (sólo su tamaño), KVD y SGD vacíos; luego el nivel 0
+        let dfd_at = 12 + 9 * 4 + 4 * 4 + 2 * 8 + 3 * 8;
+        let data_at = dfd_at + 4;
+        for v in [dfd_at as u32, 4, 0, 0] {
+            f.extend(v.to_le_bytes());
+        }
+        for v in [0u64, 0, data_at as u64, 16, 16] {
+            f.extend(v.to_le_bytes());
+        }
+        assert_eq!(f.len(), dfd_at);
+        f.extend(4u32.to_le_bytes());
+        f.extend(&px);
+        let im = decode_ktx2(&f).expect("KTX2");
+        assert_eq!((im.w, im.h), (2, 2));
+        assert_eq!(im.rgba, px);
+    }
+
     use super::*;
 
     #[test]
@@ -309,7 +446,7 @@ mod tests {
         crate::vfs::fs::write(&obj, "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n").unwrap();
         let m = load(&obj).unwrap();
         assert_eq!(m.count(), 2);
-        let img = render(&m, 0.3, 0.4, 1.0, 64, 64, [0, 0, 0], [200, 200, 255], true);
+        let img = render(&m, 0.3, 0.4, 1.0, [0.0, 0.0], false, 64, 64, [0, 0, 0], [200, 200, 255], true);
         assert!(img.chunks_exact(4).any(|p| p[2] > 20));
         let _ = crate::vfs::fs::remove_dir_all(&d);
     }
@@ -321,7 +458,7 @@ mod tests {
         for full in [true, false] {
             let t = web_time::Instant::now();
             for k in 0..5 {
-                render(&m, k as f32 * 0.1, 0.5, 1.0, 800, 600, [20, 20, 30], [150, 185, 255], full);
+                render(&m, k as f32 * 0.1, 0.5, 1.0, [0.0, 0.0], k % 2 == 0, 800, 600, [20, 20, 30], [150, 185, 255], full);
             }
             println!("full={full}: {:?} por imagen", t.elapsed() / 5);
         }
@@ -399,7 +536,9 @@ fn load_ply(f: crate::vfs::fs::File) -> Result<Mesh, String> {
     let be = format == "binary_big_endian";
     let ascii = format == "ascii";
     let mut verts: Vec<[f32; 3]> = Vec::new();
+    let mut vcols: Vec<[u8; 3]> = Vec::new();
     let mut tris: Vec<f32> = Vec::new();
+    let mut colors: Vec<[u8; 3]> = Vec::new();
     // lector de valores numéricos como f64
     let mut toks: Vec<String> = Vec::new();
     let mut tok_i = 0usize;
@@ -439,6 +578,8 @@ fn load_ply(f: crate::vfs::fs::File) -> Result<Mesh, String> {
         }
         for _ in 0..*count {
             let mut xyz = [0f32; 3];
+            let mut rgb: Option<[f64; 3]> = None;
+            let mut face_rgb: Option<[f64; 3]> = None;
             let mut idx: Vec<usize> = Vec::new();
             for p in props {
                 if let Some(ct) = &p.list {
@@ -455,12 +596,27 @@ fn load_ply(f: crate::vfs::fs::File) -> Result<Mesh, String> {
                     }
                 } else {
                     let v = next_val(&mut r, &p.ty)?;
+                    // color: 0–255 en enteros, 0–1 en reales
+                    let c = if p.ty.starts_with("float") || p.ty == "double" { v * 255.0 } else { v };
+                    let chan = match p.name.as_str() {
+                        "red" | "diffuse_red" | "r" => Some(0),
+                        "green" | "diffuse_green" | "g" => Some(1),
+                        "blue" | "diffuse_blue" | "b" => Some(2),
+                        _ => None,
+                    };
                     if name == "vertex" {
                         match p.name.as_str() {
                             "x" => xyz[0] = v as f32,
                             "y" => xyz[1] = v as f32,
                             "z" => xyz[2] = v as f32,
                             _ => {}
+                        }
+                        if let Some(k) = chan {
+                            rgb.get_or_insert([200.0; 3])[k] = c;
+                        }
+                    } else if name == "face" {
+                        if let Some(k) = chan {
+                            face_rgb.get_or_insert([200.0; 3])[k] = c;
                         }
                     }
                 }
@@ -471,11 +627,19 @@ fn load_ply(f: crate::vfs::fs::File) -> Result<Mesh, String> {
                     return Err(crate::i18n::t("demasiados vértices").into());
                 }
                 verts.push(xyz);
+                let to8 = |c: [f64; 3]| c.map(|v| v.clamp(0.0, 255.0) as u8);
+                vcols.push(rgb.map(to8).unwrap_or(NEUTRAL));
             } else if name == "face" {
                 for w in 1..idx.len().saturating_sub(1) {
-                    for &i in &[idx[0], idx[w], idx[w + 1]] {
+                    let tri = [idx[0], idx[w], idx[w + 1]];
+                    for &i in &tri {
                         tris.extend_from_slice(verts.get(i).ok_or(crate::i18n::t("índice fuera de rango"))?);
                     }
+                    let c = match face_rgb {
+                        Some(c) => c.map(|v| v.clamp(0.0, 255.0) as u8),
+                        None => [0, 1, 2].map(|k| tri.iter().map(|&i| vcols.get(i).map(|c| c[k] as u16).unwrap_or(200)).sum::<u16>().div_ceil(3).min(255) as u8),
+                    };
+                    colors.push(c);
                 }
                 if tris.len() / 9 > MAX_TRIS {
                     return Err(crate::i18n::t("demasiados triángulos").into());
@@ -483,7 +647,7 @@ fn load_ply(f: crate::vfs::fs::File) -> Result<Mesh, String> {
             }
         }
     }
-    Mesh::finish(tris)
+    Mesh::finish_c(tris, colors)
 }
 
 // ---------------------------------------------------------------------------
@@ -508,29 +672,96 @@ fn load_3mf(path: &Path) -> Result<Mesh, String> {
     let name = name.ok_or(crate::i18n::t("sin modelo"))?;
     let mut text = String::new();
     ar.by_name(&name).map_err(|e| e.to_string())?.take(MAX_BYTES).read_to_string(&mut text).map_err(|e| e.to_string())?;
-    let mut verts: Vec<[f32; 3]> = Vec::new();
-    let mut tris: Vec<f32> = Vec::new();
+    // matriz 3×4 de 3MF («m00 m01 m02 m10 … m32»): fila por vector, la última es la traslación
+    type T = [f32; 12];
+    const ID: T = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+    let parse_t = |s: Option<String>| -> T {
+        let v: Vec<f32> = s.as_deref().unwrap_or("").split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        if v.len() == 12 { v.try_into().unwrap_or(ID) } else { ID }
+    };
+    let apply = |t: &T, p: [f32; 3]| [p[0] * t[0] + p[1] * t[3] + p[2] * t[6] + t[9], p[0] * t[1] + p[1] * t[4] + p[2] * t[7] + t[10], p[0] * t[2] + p[1] * t[5] + p[2] * t[8] + t[11]];
+    // b después de a: primero a, luego b
+    let compose = |a: &T, b: &T| -> T {
+        let mut o = [0f32; 12];
+        for r in 0..4 {
+            for c in 0..3 {
+                o[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c] + if r == 3 { b[9 + c] } else { 0.0 };
+            }
+        }
+        o
+    };
+    // objetos: su malla (vértices y triángulos) o sus componentes (otro objeto con su transformación)
+    struct Obj {
+        verts: Vec<[f32; 3]>,
+        tris: Vec<[usize; 3]>,
+        comps: Vec<(String, T)>,
+    }
+    let mut objs: std::collections::HashMap<String, Obj> = std::collections::HashMap::new();
+    let mut items: Vec<(String, T)> = Vec::new();
+    let mut cur: Option<String> = None;
+    let mut nverts = 0usize;
     for t in markup::iter_tokens(&text, false) {
         let Tok::Open { name, attrs, .. } = t else { continue };
         let num = |k: &str| markup::attr(&attrs, k).and_then(|v| v.parse::<f32>().ok());
+        let s = |k: &str| markup::attr(&attrs, k).map(|v| v.to_string());
         match markup::local(&name) {
-            "mesh" => verts.clear(),
+            "object" => {
+                let id = s("id").unwrap_or_default();
+                objs.insert(id.clone(), Obj { verts: Vec::new(), tris: Vec::new(), comps: Vec::new() });
+                cur = Some(id);
+            }
             "vertex" => {
-                if verts.len() >= MAX_VERTS {
+                nverts += 1;
+                if nverts > MAX_VERTS {
                     return Err(crate::i18n::t("demasiados vértices").into());
                 }
-                verts.push([num("x").unwrap_or(0.0), num("y").unwrap_or(0.0), num("z").unwrap_or(0.0)])
+                if let Some(o) = cur.as_ref().and_then(|c| objs.get_mut(c)) {
+                    o.verts.push([num("x").unwrap_or(0.0), num("y").unwrap_or(0.0), num("z").unwrap_or(0.0)]);
+                }
             }
             "triangle" => {
-                for k in ["v1", "v2", "v3"] {
-                    let i = num(k).ok_or(crate::i18n::t("triángulo no válido"))? as usize;
-                    tris.extend_from_slice(verts.get(i).ok_or(crate::i18n::t("índice fuera de rango"))?);
+                let mut tri = [0usize; 3];
+                for (k, key) in ["v1", "v2", "v3"].into_iter().enumerate() {
+                    tri[k] = num(key).ok_or(crate::i18n::t("triángulo no válido"))? as usize;
                 }
-                if tris.len() / 9 > MAX_TRIS {
-                    return Err(crate::i18n::t("demasiados triángulos").into());
+                if let Some(o) = cur.as_ref().and_then(|c| objs.get_mut(c)) {
+                    o.tris.push(tri);
+                }
+            }
+            "component" => {
+                if let (Some(o), Some(id)) = (cur.as_ref().and_then(|c| objs.get_mut(c)), s("objectid")) {
+                    o.comps.push((id, parse_t(s("transform"))));
+                }
+            }
+            "item" => {
+                if let Some(id) = s("objectid") {
+                    items.push((id, parse_t(s("transform"))));
                 }
             }
             _ => {}
+        }
+    }
+    // sin <build>, todos los objetos con malla tal cual
+    if items.is_empty() {
+        items = objs.iter().filter(|(_, o)| !o.tris.is_empty()).map(|(id, _)| (id.clone(), ID)).collect();
+    }
+    let mut tris: Vec<f32> = Vec::new();
+    // se recorren los componentes con su transformación acumulada (sin ciclos: profundidad tope)
+    let mut stack: Vec<(String, T, u32)> = items.into_iter().map(|(id, t)| (id, t, 0)).collect();
+    while let Some((id, t, depth)) = stack.pop() {
+        let Some(o) = objs.get(&id) else { continue };
+        for tri in &o.tris {
+            for &i in tri {
+                tris.extend_from_slice(&apply(&t, *o.verts.get(i).ok_or(crate::i18n::t("índice fuera de rango"))?));
+            }
+            if tris.len() / 9 > MAX_TRIS {
+                return Err(crate::i18n::t("demasiados triángulos").into());
+            }
+        }
+        if depth < 16 {
+            for (cid, ct) in &o.comps {
+                stack.push((cid.clone(), compose(ct, &t), depth + 1));
+            }
         }
     }
     Mesh::finish(tris)
@@ -604,11 +835,16 @@ struct Gltf {
     buffers: Vec<Vec<u8>>,
     /// Nodos visitados: un grafo con hijos repetidos explotaría de forma exponencial.
     visits: std::cell::Cell<u32>,
+    /// accessors ya descomprimidos (primitivas con KHR_draco_mesh_compression): ganan a sus bufferViews
+    decoded: std::collections::HashMap<usize, (Vec<f64>, usize)>,
 }
 
 impl Gltf {
     /// Elementos de un accessor como `Vec<f64>` por elemento (1 o 3 componentes).
     fn accessor(&self, idx: usize) -> Option<(Vec<f64>, usize)> {
+        if let Some(d) = self.decoded.get(&idx) {
+            return Some(d.clone());
+        }
         let a = self.json.get("accessors")?.at(idx)?;
         let view = self.json.get("bufferViews")?.at(a.get("bufferView")?.num()? as usize)?;
         let buf = self.buffers.get(view.get("buffer")?.num()? as usize)?;
@@ -618,6 +854,7 @@ impl Gltf {
             "VEC2" => 2,
             "VEC3" => 3,
             "VEC4" => 4,
+            "MAT4" => 16,
             _ => return None,
         };
         let ct = a.get("componentType")?.num()? as u32;
@@ -707,6 +944,78 @@ impl Gltf {
     }
 }
 
+impl Gltf {
+    /// Primitivas comprimidas con Draco: se descomprimen y sus atributos e índices quedan en `decoded`
+    /// con el número de su accessor, de modo que el resto del cargador no nota la diferencia.
+    fn decode_draco(&mut self) -> Result<(), String> {
+        let mut out = std::collections::HashMap::new();
+        let mut total = 0usize;
+        for m in self.json.get("meshes").map(|m| m.arr()).unwrap_or(&[]) {
+            for prim in m.get("primitives").map(|p| p.arr()).unwrap_or(&[]) {
+                let Some(ext) = prim.get("extensions").and_then(|e| e.get("KHR_draco_mesh_compression")) else { continue };
+                let bytes = (|| {
+                    let view = self.json.get("bufferViews")?.at(ext.get("bufferView")?.num()? as usize)?;
+                    let buf = self.buffers.get(view.get("buffer")?.num()? as usize)?;
+                    let off = view.get("byteOffset").and_then(|x| x.num()).unwrap_or(0.0) as usize;
+                    let len = view.get("byteLength")?.num()? as usize;
+                    buf.get(off..off.checked_add(len)?)
+                })()
+                .ok_or(crate::i18n::t("compresión Draco no válida"))?;
+                total += bytes.len();
+                if total > 256 << 20 {
+                    return Err(crate::i18n::t("buffers demasiado grandes").into());
+                }
+                let mesh = crate::thumbs::guarded(|| {
+                    let mut buf = draco_core::DecoderBuffer::new(bytes);
+                    let mut mesh = draco_core::Mesh::new();
+                    draco_core::MeshDecoder::new().decode(&mut buf, &mut mesh).ok().map(|_| mesh)
+                })
+                .flatten()
+                .ok_or(crate::i18n::t("compresión Draco no válida"))?;
+                let np = mesh.num_points();
+                if np > 20_000_000 || mesh.num_faces() > 20_000_000 {
+                    return Err(crate::i18n::t("malla no válida").into());
+                }
+                // índices: los de las caras, si la primitiva dice dónde ponerlos
+                if let Some(ix) = prim.get("indices").and_then(|x| x.num()) {
+                    let mut v = Vec::with_capacity(mesh.num_faces() * 3);
+                    for f in 0..mesh.num_faces() {
+                        let face = mesh.face(draco_core::FaceIndex(f as u32));
+                        v.extend(face.iter().map(|p| p.0 as f64));
+                    }
+                    out.insert(ix as usize, (v, 1));
+                }
+                // cada atributo glTF dice qué atributo Draco (por su id único) lo contiene
+                let (Some(attrs), Some(map)) = (prim.get("attributes"), ext.get("attributes")) else { continue };
+                if let crate::markup::Json::Obj(pairs) = map {
+                    for (name, id) in pairs {
+                        let (Some(acc), Some(id)) = (attrs.get(name).and_then(|a| a.num()), id.num()) else { continue };
+                        let Some(a) = mesh.attribute_by_unique_id(id as u32) else { continue };
+                        let nc = a.num_components() as usize;
+                        if nc == 0 || nc > 4 {
+                            continue;
+                        }
+                        let vals = a.read_f32s(np, nc);
+                        // atributos normalizados (colores en enteros): a 0..1 como haría el accessor
+                        let norm = matches!(self.json.get("accessors").and_then(|x| x.at(acc as usize)).and_then(|x| x.get("normalized")), Some(crate::markup::Json::Bool(true)));
+                        let ct = self.json.get("accessors").and_then(|x| x.at(acc as usize)).and_then(|x| x.get("componentType")).and_then(|x| x.num()).unwrap_or(5126.0) as u32;
+                        let div = match (norm, ct) {
+                            (true, 5121) => 255.0,
+                            (true, 5123) => 65535.0,
+                            (true, 5120) => 127.0,
+                            (true, 5122) => 32767.0,
+                            _ => 1.0,
+                        };
+                        out.insert(acc as usize, (vals.into_iter().map(|x| x as f64 / div).collect(), nc));
+                    }
+                }
+            }
+        }
+        self.decoded = out;
+        Ok(())
+    }
+}
+
 fn load_gltf(path: &Path) -> Result<Mesh, String> {
     use crate::markup::parse_json;
     let data = crate::vfs::fs::read(path).map_err(|e| e.to_string())?;
@@ -730,9 +1039,6 @@ fn load_gltf(path: &Path) -> Result<Mesh, String> {
         (String::from_utf8_lossy(&data).into_owned(), None)
     };
     let json = parse_json(&json_text).ok_or(crate::i18n::t("JSON no válido"))?;
-    if json.get("extensionsRequired").map(|e| e.arr().iter().any(|x| x.str() == Some("KHR_draco_mesh_compression"))).unwrap_or(false) {
-        return Err(crate::i18n::t("compresión Draco no admitida").into());
-    }
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut buffers: Vec<Vec<u8>> = Vec::new();
     let mut budget: usize = 512 << 20;
@@ -760,7 +1066,8 @@ fn load_gltf(path: &Path) -> Result<Mesh, String> {
             None => Vec::new(),
         });
     }
-    let g = Gltf { json, buffers, visits: std::cell::Cell::new(0) };
+    let mut g = Gltf { json, buffers, visits: std::cell::Cell::new(0), decoded: Default::default() };
+    g.decode_draco()?;
     let ident: M4 = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
     let mut tris = Vec::new();
     let scene = g.json.get("scene").and_then(|s| s.num()).unwrap_or(0.0) as usize;
@@ -788,6 +1095,57 @@ const MAX_PBR_VERTS: usize = 5_000_000;
 const MAX_TEX_SIDE: u32 = 2048;
 /// Tope de bytes RGBA de todas las texturas de un modelo juntas (96 de 2048² serían 1,5 GiB).
 const MAX_TEX_BYTES: usize = 512 << 20;
+
+/// Primer nivel de una textura KTX2: sin comprimir (RGBA8) o en bloques BC1/BC3/BC7, ETC2 o ASTC 4×4,
+/// con o sin supercompresión Zstandard/zlib. BasisLZ/UASTC (que requieren transcodificar) no se leen.
+fn decode_ktx2(bytes: &[u8]) -> Option<crate::pbr::Image> {
+    use ktx2::{Format, SupercompressionScheme};
+    use std::io::Read;
+    let r = ktx2::Reader::new(bytes).ok()?;
+    let h = r.header();
+    let (w, hh) = (h.pixel_width as usize, (h.pixel_height as usize).max(1));
+    if w == 0 || w > 16384 || hh > 16384 {
+        return None;
+    }
+    let level = r.levels().next()?;
+    let raw: Vec<u8> = match h.supercompression_scheme {
+        None => level.data.to_vec(),
+        Some(SupercompressionScheme::Zstandard) => {
+            let mut out = Vec::new();
+            ruzstd::decoding::StreamingDecoder::new(level.data).ok()?.take(256 << 20).read_to_end(&mut out).ok()?;
+            out
+        }
+        Some(SupercompressionScheme::ZLIB) => {
+            let mut out = Vec::new();
+            flate2::read::ZlibDecoder::new(level.data).take(256 << 20).read_to_end(&mut out).ok()?;
+            out
+        }
+        _ => return None,
+    };
+    let f = h.format?;
+    let rgba = if matches!(f, Format::R8G8B8A8_UNORM | Format::R8G8B8A8_SRGB) {
+        raw.get(..w * hh * 4)?.to_vec()
+    } else {
+        let mut px = vec![0u32; w * hh];
+        let ok = match f {
+            Format::BC1_RGB_UNORM_BLOCK | Format::BC1_RGB_SRGB_BLOCK | Format::BC1_RGBA_UNORM_BLOCK | Format::BC1_RGBA_SRGB_BLOCK => texture2ddecoder::decode_bc1(&raw, w, hh, &mut px),
+            Format::BC3_UNORM_BLOCK | Format::BC3_SRGB_BLOCK => texture2ddecoder::decode_bc3(&raw, w, hh, &mut px),
+            Format::BC7_UNORM_BLOCK | Format::BC7_SRGB_BLOCK => texture2ddecoder::decode_bc7(&raw, w, hh, &mut px),
+            Format::ETC2_R8G8B8_UNORM_BLOCK | Format::ETC2_R8G8B8_SRGB_BLOCK => texture2ddecoder::decode_etc2_rgb(&raw, w, hh, &mut px),
+            Format::ETC2_R8G8B8A8_UNORM_BLOCK | Format::ETC2_R8G8B8A8_SRGB_BLOCK => texture2ddecoder::decode_etc2_rgba8(&raw, w, hh, &mut px),
+            Format::ASTC_4x4_UNORM_BLOCK | Format::ASTC_4x4_SRGB_BLOCK => texture2ddecoder::decode_astc(&raw, w, hh, 4, 4, &mut px),
+            _ => return None,
+        };
+        ok.ok()?;
+        // 0xAARRGGBB -> RGBA
+        px.iter().flat_map(|p| { let [b, g, r, a] = p.to_le_bytes(); [r, g, b, a] }).collect()
+    };
+    let mut img = image::RgbaImage::from_raw(w as u32, hh as u32, rgba)?;
+    if img.width() > MAX_TEX_SIDE || img.height() > MAX_TEX_SIDE {
+        img = image::DynamicImage::ImageRgba8(img).thumbnail(MAX_TEX_SIDE, MAX_TEX_SIDE).into_rgba8();
+    }
+    Some(crate::pbr::Image { w: img.width() as usize, h: img.height() as usize, rgba: img.into_raw() })
+}
 
 fn jnum(j: Option<&crate::markup::Json>, d: f32) -> f32 {
     j.and_then(|x| x.num()).map(|x| x as f32).unwrap_or(d)
@@ -839,6 +1197,9 @@ impl Gltf {
     }
 
     fn decode_image(bytes: &[u8]) -> Option<crate::pbr::Image> {
+        if bytes.starts_with(&[0xAB, b'K', b'T', b'X', b' ', b'2', b'0', 0xBB]) {
+            return crate::thumbs::guarded(|| decode_ktx2(bytes)).flatten();
+        }
         let d = if bytes.starts_with(&[0xFF, 0xD8]) {
             crate::thumbs::decode_jpeg_from(std::io::Cursor::new(bytes), MAX_TEX_SIDE, 1)?
         } else {
@@ -929,7 +1290,9 @@ impl Gltf {
                 continue;
             }
             // EXT_texture_webp / basisu: se prefiere la fuente que sepamos leer
-            let src = t.get("extensions").and_then(|e| e.get("EXT_texture_webp")).and_then(|w| w.get("source")).or_else(|| t.get("source")).and_then(|x| x.num()).map(|x| x as usize);
+            // (KTX2 de KHR_texture_basisu, al final: si es BasisLZ no se puede leer)
+            let ext_src = |name: &str| t.get("extensions").and_then(|e| e.get(name)).and_then(|w| w.get("source"));
+            let src = ext_src("EXT_texture_webp").or_else(|| t.get("source")).or_else(|| ext_src("KHR_texture_basisu")).and_then(|x| x.num()).map(|x| x as usize);
             let smp = t.get("sampler").and_then(|x| x.num()).and_then(|i| jsmp.get(i as usize));
             let (ws, wt) = (wrap_code(smp.and_then(|s| s.get("wrapS")).and_then(|x| x.num())), wrap_code(smp.and_then(|s| s.get("wrapT")).and_then(|x| x.num())));
             let mut image = 0;
@@ -973,7 +1336,7 @@ impl Gltf {
         let mut total = 0usize;
         if roots.is_empty() {
             for i in 0..self.json.get("meshes").map(|m| m.arr().len()).unwrap_or(0) {
-                self.prims_of(i, ident, &mut pbr, &mut total)?;
+                self.prims_of(i, ident, &mut pbr, &mut total, None)?;
             }
         } else {
             for &r in roots {
@@ -983,7 +1346,146 @@ impl Gltf {
         if pbr.prims.is_empty() {
             return None;
         }
+        pbr.anim = self.load_anim();
         Some(pbr)
+    }
+
+    /// Datos para deformar una primitiva con esqueleto (nodo con `skin`, JOINTS_0/WEIGHTS_0) o morph
+    /// targets (desplazamientos POSITION). `None` si es sólida.
+    #[allow(clippy::too_many_arguments)]
+    fn deform_of(&self, prim: &crate::markup::Json, mesh: usize, node: Option<usize>, nv: usize, pos: &[f64], verts: &[f32], m: &M4) -> Option<crate::pbr::Deform> {
+        use crate::pbr::{Deform, STRIDE};
+        let attrs = prim.get("attributes")?;
+        let skin = node.and_then(|n| self.json.get("nodes")?.at(n)?.get("skin")?.num()).map(|s| s as usize);
+        let acc = |name: &str, nc: usize| attrs.get(name).and_then(|a| a.num()).and_then(|i| self.accessor(i as usize)).filter(|x| x.1 == nc && x.0.len() == nv * nc).map(|x| x.0);
+        let (joints, weights) = match (skin, acc("JOINTS_0", 4), acc("WEIGHTS_0", 4)) {
+            (Some(_), Some(j), Some(w)) => (
+                j.chunks_exact(4).map(|c| [c[0] as u16, c[1] as u16, c[2] as u16, c[3] as u16]).collect::<Vec<_>>(),
+                w.chunks_exact(4).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32]).collect::<Vec<_>>(),
+            ),
+            _ => (Vec::new(), Vec::new()),
+        };
+        let skin = skin.filter(|_| !joints.is_empty());
+        let targets: Vec<Vec<f32>> = prim
+            .get("targets")
+            .map(|t| t.arr())
+            .unwrap_or(&[])
+            .iter()
+            .take(64)
+            .map(|t| t.get("POSITION").and_then(|a| a.num()).and_then(|i| self.accessor(i as usize)).filter(|x| x.1 == 3 && x.0.len() == nv * 3).map(|x| x.0.iter().map(|&v| v as f32).collect()).unwrap_or_default())
+            .collect();
+        if skin.is_none() && targets.iter().all(|t| t.is_empty()) {
+            return None;
+        }
+        // normales locales: las del visor llevadas de vuelta (sin Z arriba y sin la matriz del nodo)
+        let inv = crate::pbr::invert(m);
+        let mut local = Vec::with_capacity(nv * 6);
+        for i in 0..nv {
+            let v = &verts[i * STRIDE..i * STRIDE + 6];
+            let n = [v[3], v[5], -v[4]];
+            let ln = [inv[0] * n[0] + inv[4] * n[1] + inv[8] * n[2], inv[1] * n[0] + inv[5] * n[1] + inv[9] * n[2], inv[2] * n[0] + inv[6] * n[1] + inv[10] * n[2]];
+            local.extend_from_slice(&[pos[i * 3] as f32, pos[i * 3 + 1] as f32, pos[i * 3 + 2] as f32, ln[0], ln[1], ln[2]]);
+        }
+        let default_weights = self.json.get("meshes").and_then(|x| x.at(mesh)).and_then(|x| x.get("weights")).map(|w| w.arr().iter().filter_map(|x| x.num()).map(|x| x as f32).collect()).unwrap_or_default();
+        Some(Deform { local, skin, joints, weights, targets, default_weights })
+    }
+
+    /// La primera animación del archivo: pistas de traslación, rotación, escala y pesos de morph de los
+    /// nodos, y los esqueletos que mueven.
+    fn load_anim(&self) -> Option<crate::pbr::Anim> {
+        use crate::pbr::*;
+        let nodes = self.json.get("nodes")?.arr();
+        let a = self.json.get("animations")?.at(0)?;
+        let samplers = a.get("samplers")?.arr();
+        let mut channels = Vec::new();
+        let mut keys = 0usize;
+        let mut duration = 0f32;
+        for c in a.get("channels")?.arr().iter().take(10_000) {
+            let tg = c.get("target")?;
+            let Some(node) = tg.get("node").and_then(|x| x.num()).map(|x| x as usize).filter(|&n| n < nodes.len()) else { continue };
+            let path = match tg.get("path").and_then(|x| x.str()) {
+                Some("translation") => 0u8,
+                Some("rotation") => 1,
+                Some("scale") => 2,
+                Some("weights") => 3,
+                _ => continue,
+            };
+            let Some(s) = c.get("sampler").and_then(|x| x.num()).and_then(|i| samplers.get(i as usize)) else { continue };
+            let Some((times, _)) = s.get("input").and_then(|x| x.num()).and_then(|i| self.accessor(i as usize)) else { continue };
+            let Some((vals, nc)) = s.get("output").and_then(|x| x.num()).and_then(|i| self.accessor(i as usize)) else { continue };
+            let want = match path {
+                1 => 4,
+                3 => 1,
+                _ => 3,
+            };
+            if nc != want || times.is_empty() {
+                continue;
+            }
+            // pesos: un escalar por morph target en cada fotograma clave
+            let per_key = if path == 3 { vals.len() / times.len().max(1) / if s.get("interpolation").and_then(|x| x.str()) == Some("CUBICSPLINE") { 3 } else { 1 } } else { nc };
+            let nc = per_key.max(1);
+            keys += times.len();
+            if keys > 2_000_000 {
+                break;
+            }
+            let interp = s.get("interpolation").and_then(|x| x.str()).unwrap_or("LINEAR");
+            // CUBICSPLINE: tangente de entrada, valor, tangente de salida; se queda el valor
+            let values: Vec<f32> = if interp == "CUBICSPLINE" {
+                vals.chunks(nc * 3).filter(|ch| ch.len() == nc * 3).flat_map(|ch| ch[nc..2 * nc].iter().map(|&x| x as f32)).collect()
+            } else {
+                vals.iter().map(|&x| x as f32).collect()
+            };
+            let times: Vec<f32> = times.iter().map(|&x| x as f32).collect();
+            duration = duration.max(times.last().copied().unwrap_or(0.0));
+            channels.push(Channel { node, path, times, values, step: interp == "STEP" });
+        }
+        if channels.is_empty() || !duration.is_finite() || duration <= 0.0 {
+            return None;
+        }
+        let mut parent = vec![None; nodes.len()];
+        for (i, n) in nodes.iter().enumerate() {
+            for c in n.get("children").map(|c| c.arr()).unwrap_or(&[]) {
+                if let Some(k) = c.num().map(|x| x as usize).filter(|&k| k < nodes.len() && k != i) {
+                    parent[k] = Some(i);
+                }
+            }
+        }
+        let rest = nodes
+            .iter()
+            .map(|n| {
+                let v = |k: &str, d: &[f32]| -> Vec<f32> {
+                    let v: Vec<f32> = n.get(k).map(|a| a.arr().iter().filter_map(|x| x.num()).map(|x| x as f32).collect()).unwrap_or_default();
+                    if v.len() == d.len() { v } else { d.to_vec() }
+                };
+                let (t, r, s) = (v("translation", &[0., 0., 0.]), v("rotation", &[0., 0., 0., 1.]), v("scale", &[1., 1., 1.]));
+                Trs { t: [t[0], t[1], t[2]], r: [r[0], r[1], r[2], r[3]], s: [s[0], s[1], s[2]], mat: n.get("matrix").map(|_| node_matrix(n)) }
+            })
+            .collect();
+        let skins = self
+            .json
+            .get("skins")
+            .map(|s| s.arr())
+            .unwrap_or(&[])
+            .iter()
+            .take(1024)
+            .map(|sk| {
+                let joints: Vec<usize> = sk.get("joints").map(|j| j.arr().iter().filter_map(|x| x.num()).map(|x| x as usize).filter(|&j| j < nodes.len()).collect()).unwrap_or_default();
+                let ibm = sk.get("inverseBindMatrices").and_then(|a| a.num()).and_then(|i| self.accessor(i as usize)).filter(|x| x.1 == 16).map(|x| x.0).unwrap_or_default();
+                let inv_bind = (0..joints.len())
+                    .map(|i| {
+                        let mut m = crate::pbr::IDENT;
+                        if let Some(c) = ibm.get(i * 16..i * 16 + 16) {
+                            for (d, s) in m.iter_mut().zip(c) {
+                                *d = *s as f32;
+                            }
+                        }
+                        m
+                    })
+                    .collect();
+                crate::pbr::Skin { joints, inv_bind }
+            })
+            .collect();
+        Some(Anim { duration, parent, rest, channels, skins })
     }
 
     fn walk_pbr(&self, node: usize, parent: &M4, pbr: &mut crate::pbr::Pbr, total: &mut usize, depth: u32) -> Option<()> {
@@ -997,7 +1499,7 @@ impl Gltf {
         let n = self.json.get("nodes")?.at(node)?;
         let m = mul(parent, &node_matrix(n));
         if let Some(mesh) = n.get("mesh").and_then(|x| x.num()) {
-            self.prims_of(mesh as usize, &m, pbr, total)?;
+            self.prims_of(mesh as usize, &m, pbr, total, Some(node))?;
         }
         for c in n.get("children").map(|c| c.arr()).unwrap_or(&[]) {
             if let Some(i) = c.num() {
@@ -1007,7 +1509,7 @@ impl Gltf {
         Some(())
     }
 
-    fn prims_of(&self, mesh: usize, m: &M4, pbr: &mut crate::pbr::Pbr, total: &mut usize) -> Option<()> {
+    fn prims_of(&self, mesh: usize, m: &M4, pbr: &mut crate::pbr::Pbr, total: &mut usize, node: Option<usize>) -> Option<()> {
         use crate::pbr::*;
         let det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) + m[8] * (m[1] * m[6] - m[2] * m[5]);
         let mirrored = det < 0.0;
@@ -1096,7 +1598,8 @@ impl Gltf {
                 pbr.materials.push(Material::default());
                 pbr.materials.len() - 1
             });
-            pbr.prims.push(Prim { verts, indices, material });
+            let deform = self.deform_of(prim, mesh, node, nv, &pos, &verts, m).map(Box::new);
+            pbr.prims.push(Prim { verts, indices, material, node, world: *m, deform });
         }
         Some(())
     }

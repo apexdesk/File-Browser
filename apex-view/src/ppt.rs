@@ -924,7 +924,7 @@ impl Data {
     fn draw(&self, n: usize, fonts: &mut FontCache) -> Page {
         let (w, h) = self.size;
         let listed = &self.slides[n];
-        let mut page = Page { width: w, height: h, background: Some(Rgba::WHITE), items: Vec::new(), text: Vec::new() };
+        let mut page = Page { width: w, height: h, background: Some(Rgba::WHITE), items: Vec::new(), text: Vec::new(), clipped: false };
         let Some(slide) = self.container(listed.persist).filter(|c| c.typ == SLIDE) else { return page };
         let masters = self.masters_of(slide);
         let flags = |c: Rec| child(c, SLIDE_ATOM).and_then(|a| u16_at(a.body, 20)).unwrap_or(if c.typ == MAIN_MASTER { 0 } else { 7 });

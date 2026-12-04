@@ -67,6 +67,33 @@ fn sevenz_header_ok(path: &Path) -> Result<(), String> {
 }
 
 /// Formato según el nombre del archivo.
+/// Formato por el contenido (para extensiones que no lo dicen, como .cbr, .cb7 o .cbt).
+pub fn detect_content(p: &Path) -> Option<Format> {
+    let mut h = [0u8; 512];
+    let mut f = File::open(p).ok()?;
+    let mut n = 0;
+    while n < h.len() {
+        match f.read(&mut h[n..]) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => n += k,
+        }
+    }
+    let h = &h[..n];
+    if h.starts_with(b"Rar!") {
+        Some(Format::Rar)
+    } else if h.starts_with(b"7z\xBC\xAF\x27\x1C") {
+        Some(Format::SevenZ)
+    } else if h.starts_with(b"PK") {
+        Some(Format::Zip)
+    } else if h.starts_with(&[0x1f, 0x8b]) {
+        Some(Format::TarGz)
+    } else if h.get(257..262) == Some(b"ustar") {
+        Some(Format::Tar)
+    } else {
+        None
+    }
+}
+
 pub fn detect(p: &Path) -> Option<Format> {
     let n = p.file_name()?.to_string_lossy().to_lowercase();
     if n.ends_with(".tar.gz") || n.ends_with(".tgz") {
@@ -246,7 +273,7 @@ fn note_unsupported(p: &Progress, name: &str) {
 
 /// Índice del contenido sin extraer. Para en `max` entradas o al agotar `budget`.
 pub fn list(path: &Path, max: usize, budget: Duration) -> Result<Listing, String> {
-    let fmt = detect(path).ok_or(crate::i18n::t("formato no soportado"))?;
+    let fmt = detect(path).or_else(|| detect_content(path)).ok_or(crate::i18n::t("formato no soportado"))?;
     let mut items: Vec<Item> = Vec::new();
     let mut truncated = false;
     match fmt {
@@ -314,7 +341,7 @@ pub fn list(path: &Path, max: usize, budget: Duration) -> Result<Listing, String
 /// Extrae una sola entrada (`entry`, tal como la da `list`) dentro de `dst` y devuelve su ruta.
 /// Rechaza entradas mayores que `max` bytes o con rutas que escapan de `dst`.
 pub fn read_entry(src: &Path, entry: &str, dst: &Path, max: u64) -> Result<std::path::PathBuf, String> {
-    let fmt = detect(src).ok_or(crate::i18n::t("formato no soportado"))?;
+    let fmt = detect(src).or_else(|| detect_content(src)).ok_or(crate::i18n::t("formato no soportado"))?;
     if !safe(Path::new(entry)) {
         return Err(crate::i18n::t("ruta no válida").into());
     }
@@ -422,7 +449,7 @@ pub const MAX_EXPANDED: u64 = 64 << 30;
 /// Si falla o se cancela y `dst` no existía, se borra entero: nunca queda una carpeta a medias que
 /// parezca una extracción buena (la carpeta es siempre nueva; el reintento con contraseña la vuelve
 /// a crear). Si `dst` ya existía, se deja como esté.
-pub fn extract_all(src: &Path, dst: &Path, p: &Progress, ctx: &egui::Context, pass: Option<&str>) -> Result<Vec<String>, String> {
+pub fn extract_all(src: &Path, dst: &Path, p: &Progress, ctx: &crate::vfs::Ctx, pass: Option<&str>) -> Result<Vec<String>, String> {
     let fresh = fs::symlink_metadata(dst).is_err();
     let r = extract_inner(src, dst, p, ctx, pass);
     if r.is_err() && fresh {
@@ -431,7 +458,7 @@ pub fn extract_all(src: &Path, dst: &Path, p: &Progress, ctx: &egui::Context, pa
     r
 }
 
-fn extract_inner(src: &Path, dst: &Path, p: &Progress, ctx: &egui::Context, pass: Option<&str>) -> Result<Vec<String>, String> {
+fn extract_inner(src: &Path, dst: &Path, p: &Progress, ctx: &crate::vfs::Ctx, pass: Option<&str>) -> Result<Vec<String>, String> {
     let fmt = detect(src).ok_or(crate::i18n::t("formato no soportado"))?;
     if fmt == Format::Zip {
         return crate::tools::unzip_to(src, dst, p, ctx, pass);

@@ -156,6 +156,8 @@ struct PropsDlg {
     kind: String,
     mtime: i64,
     mode: String,
+    /// Windows: lista de control de acceso NTFS (`icacls`), leída en segundo plano
+    acl: Arc<crate::vfs::sync::Mutex<Option<String>>>,
     // edición
     name: String,
     name_orig: String,
@@ -238,7 +240,8 @@ enum Undo {
 
 /// Qué hay que registrar cuando termina la operación en curso.
 enum OpMeta {
-    Copy { mv: bool, replay: bool },
+    /// `batch`: distinto de 0 si viene de un rehacer repartido en varias tareas (ver `last_batch`).
+    Copy { mv: bool, replay: bool, batch: u32 },
     /// Copia/movimiento con «Reemplazar»: `names` son los nombres que ya existían en el destino.
     Replace { mv: bool, names: Vec<String> },
     /// Deshacer/rehacer un movimiento entre sistemas de archivos: al terminar, `done` pasa a la otra
@@ -442,6 +445,28 @@ fn copy_undo(mv: bool, v: Vec<(PathBuf, PathBuf)>, trashed: &[PathBuf]) -> Undo 
     }
     let rep: Vec<PathBuf> = trashed.iter().filter(|r| v.iter().any(|(_, n)| n == *r)).cloned().collect();
     if rep.is_empty() { Undo::Copied(v) } else { Undo::CopiedRepl(v, rep) }
+}
+
+/// Suma `u` a la entrada `top` (tareas de un mismo rehacer de copia, una por carpeta de destino), si
+/// son del mismo tipo de copia; `false` si no se pueden juntar.
+fn join_undo(top: &mut Undo, u: &Undo) -> bool {
+    match (top, u) {
+        (Undo::Copied(a), Undo::Copied(b)) => a.extend(b.iter().cloned()),
+        (top, Undo::CopiedRepl(b, rb)) if matches!(top, Undo::Copied(_)) => {
+            if let Undo::Copied(a) = top {
+                let mut v = std::mem::take(a);
+                v.extend(b.iter().cloned());
+                *top = Undo::CopiedRepl(v, rb.clone());
+            }
+        }
+        (Undo::CopiedRepl(a, _), Undo::Copied(b)) => a.extend(b.iter().cloned()),
+        (Undo::CopiedRepl(a, ra), Undo::CopiedRepl(b, rb)) => {
+            a.extend(b.iter().cloned());
+            ra.extend(rb.iter().cloned());
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// Deshacer «copiar reemplazando», antes de mandar las copias a la papelera: cada copia que ocupa el
@@ -891,7 +916,8 @@ pub struct App {
     /// El usuario cerró el panel del portapapeles (reaparece al copiar de nuevo).
     clip_hidden: bool,
     /// Listados de las columnas estáticas de la vista de columnas: ruta -> (instante, filas).
-    col_cache: HashMap<PathBuf, (Instant, Arc<Vec<(String, bool)>>)>,
+    /// Listados de las columnas: cuándo, con o sin ocultos, y las filas.
+    col_cache: HashMap<PathBuf, (Instant, bool, Arc<Vec<(String, bool)>>)>,
     /// Carpetas cuyo listado de columnas se está leyendo en un hilo.
     col_busy: HashSet<PathBuf>,
     /// Se está pintando la columna activa de la vista de columnas (sin cabecera ni columnas extra).
@@ -965,22 +991,22 @@ pub struct App {
     drives: Vec<Place>,
     network: Vec<NetPlace>,
     net_check: Instant,
-    net_nav: Arc<std::sync::Mutex<Option<PathBuf>>>,
-    net_err: Arc<std::sync::Mutex<Option<String>>>,
+    net_nav: Arc<crate::vfs::sync::Mutex<Option<PathBuf>>>,
+    net_err: Arc<crate::vfs::sync::Mutex<Option<String>>>,
     net_busy: Arc<AtomicBool>,
     /// Lista de red calculada en segundo plano (consulta procesos y puede tardar).
-    net_list: Arc<std::sync::Mutex<Option<Vec<NetPlace>>>>,
+    net_list: Arc<crate::vfs::sync::Mutex<Option<Vec<NetPlace>>>>,
     /// Unidades y raíces del índice, calculadas en un hilo (en Windows `exists()` de cada letra puede colgarse).
-    drives_slot: Arc<std::sync::Mutex<Option<(Vec<Place>, Vec<PathBuf>)>>>,
+    drives_slot: Arc<crate::vfs::sync::Mutex<Option<(Vec<Place>, Vec<PathBuf>)>>>,
     drives_busy: Arc<AtomicBool>,
     index_roots: Vec<PathBuf>,
     net_refreshing: Arc<AtomicBool>,
-    net_shares: Arc<std::sync::Mutex<Option<NetShares>>>,
+    net_shares: Arc<crate::vfs::sync::Mutex<Option<NetShares>>>,
     /// Trabajos de E/S lentos (crear, renombrar…) hechos en un hilo; cada uno deja aquí lo que debe
     /// ejecutarse en el hilo de la interfaz al terminar.
-    io_done: Arc<std::sync::Mutex<Vec<Box<dyn FnOnce(&mut App) + Send>>>>,
+    io_done: Arc<crate::vfs::sync::Mutex<Vec<Box<dyn FnOnce(&mut App) + Send>>>>,
     /// Vigilancia de cambios del directorio, consultada en un hilo (un `stat` en red puede bloquear).
-    watch_res: Arc<std::sync::Mutex<Vec<(PathBuf, Option<web_time::SystemTime>)>>>,
+    watch_res: Arc<crate::vfs::sync::Mutex<Vec<(PathBuf, Option<web_time::SystemTime>)>>>,
     net_users: HashMap<String, String>,
     side_drop: Option<PathBuf>,
     /// carpeta (fila) bajo el puntero en el fotograma anterior: destino de lo soltado desde fuera
@@ -1007,7 +1033,7 @@ pub struct App {
     /// Diálogo «hay tareas en curso» al intentar cerrar; `quit_ok` = ya confirmado.
     quit_ask: bool,
     /// Filas de la papelera mostradas (en el mismo orden que `entries` en la vista Papelera).
-    trash_rows: Arc<std::sync::Mutex<Vec<extras::TrashRow>>>,
+    trash_rows: Arc<crate::vfs::sync::Mutex<Vec<extras::TrashRow>>>,
     trash_job: Option<std::sync::mpsc::Receiver<Result<(bool, usize), String>>>,
     confirm_purge: Option<PurgeReq>,
     /// Programa que se ejecutaría con doble clic o Enter: antes se pregunta.
@@ -1025,8 +1051,8 @@ pub struct App {
     /// Último enfoque/visibilidad comunicado al hilo de vigilancia: 0 minimizada, 1 sin foco, 2 con foco.
     vis_state: Arc<std::sync::atomic::AtomicU8>,
     /// Rutas que vigila el hilo de cambios de carpeta y su aviso para despertarlo.
-    watch_paths: Arc<std::sync::Mutex<Vec<PathBuf>>>,
-    #[cfg(not(target_arch = "wasm32"))]
+    watch_paths: Arc<crate::vfs::sync::Mutex<Vec<PathBuf>>>,
+    #[cfg(not(web_st))]
     watch_wake: Option<Sender<()>>,
     /// Clave de un servidor SSH nuevo y los datos con los que se intentaba conectar.
     host_key: Option<(crate::sftp::PendingKey, NetLogin)>,
@@ -1038,6 +1064,19 @@ pub struct App {
     theme_anim: Option<(theme::Pal, theme::Pal, bool, Instant)>,
     undo_stack: Vec<Undo>,
     redo_stack: Vec<Undo>,
+    /// Deshacer/rehacer con E/S en un hilo aún sin terminar: mientras haya alguno no se empieza otro.
+    hist_jobs: usize,
+    /// El portapapeles del sistema tenía archivos la última vez que se miró (al volver el foco a la
+    /// ventana y al arrancar): «Pegar» se ofrece también con lo copiado desde otra aplicación.
+    sys_clip: bool,
+    /// Ya se está buscando adónde ir porque la carpeta abierta ha desaparecido (ver `watch_tick`).
+    gone_pending: bool,
+    /// Tareas de copia que vienen de un mismo rehacer (una por carpeta de destino): `batch_seq` da el
+    /// número de la siguiente; `last_batch` es la del último registro, que las siguientes amplían.
+    batch_seq: u32,
+    last_batch: u32,
+    /// Trabajos de `spawn_io` que aún no han acabado su parte en el hilo (al cerrar se avisa de ellos).
+    io_jobs: Arc<std::sync::atomic::AtomicUsize>,
     conflict: Option<ConflictDlg>,
     closed_tabs: Vec<TabState>,
     rename: Option<(u32, String, bool)>,
@@ -1111,10 +1150,7 @@ impl App {
         let li = crate::i18n::resolve(&cfg.lang);
         crate::i18n::set(li);
         fsys::set_date_style(fsys::DateStyle::from_code(&cfg.date_fmt));
-        let font_ok = crate::i18n::install_fonts(&ctx, li);
-        if !font_ok {
-            eprintln!("aviso: no se encontró una fuente CJK del sistema");
-        }
+        crate::i18n::install_fonts(&ctx, li);
         let mut cfg = cfg;
         if cfg!(target_os = "android") || crate::vfs::WEB {
             cfg.preview_window = false;
@@ -1124,7 +1160,7 @@ impl App {
             cfg.native_deco = true;
         }
         // en pantallas estrechas (móvil) la barra lateral empieza oculta
-        if cfg!(target_os = "android") && ctx.content_rect().width() < 620.0 {
+        if (cfg!(target_os = "android") || crate::vfs::touch_web()) && ctx.content_rect().width() < 620.0 {
             cfg.show_sidebar = false;
         }
         let sys_theme = Arc::new(std::sync::atomic::AtomicU8::new(0));
@@ -1234,14 +1270,14 @@ impl App {
         if tabs_init.is_empty() {
             tabs_init.push(TabState::new(start.clone()));
         }
-        let ctx_for_inbox = ctx.clone();
+        let ctx_for_inbox = crate::vfs::bg(&ctx);
         #[cfg(target_os = "macos")]
         let ctx_for_mac = ctx.clone();
         if cfg.index_enabled {
             index::start(tools::all_roots(), cc.egui_ctx.clone());
         }
         let mut app = App {
-            was_focused: true,
+            was_focused: false,
             transparent: !cfg.native_deco,
             thumbs: Thumbs::new(&ctx),
             thumb_want: Vec::new(),
@@ -1264,7 +1300,7 @@ impl App {
             load_rx,
             loading: false,
             sort_pending: false,
-            touch: cfg!(target_os = "android"),
+            touch: cfg!(target_os = "android") || crate::vfs::touch_web(),
             touch_press: None,
             phone: false,
             addr_press: None,
@@ -1335,17 +1371,17 @@ impl App {
             network: Vec::new(),
             // vencido: la primera pasada de la lista de red se hace en segundo plano al arrancar
             net_check: Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now),
-            net_nav: Arc::new(std::sync::Mutex::new(None)),
-            net_err: Arc::new(std::sync::Mutex::new(None)),
+            net_nav: Arc::new(crate::vfs::sync::Mutex::new(None)),
+            net_err: Arc::new(crate::vfs::sync::Mutex::new(None)),
             net_busy: Arc::new(AtomicBool::new(false)),
-            net_list: Arc::new(std::sync::Mutex::new(None)),
-            drives_slot: Arc::new(std::sync::Mutex::new(None)),
+            net_list: Arc::new(crate::vfs::sync::Mutex::new(None)),
+            drives_slot: Arc::new(crate::vfs::sync::Mutex::new(None)),
             drives_busy: Arc::new(AtomicBool::new(false)),
             index_roots: tools::all_roots(),
             net_refreshing: Arc::new(AtomicBool::new(false)),
-            net_shares: Arc::new(std::sync::Mutex::new(None)),
-            io_done: Arc::new(std::sync::Mutex::new(Vec::new())),
-            watch_res: Arc::new(std::sync::Mutex::new(Vec::new())),
+            net_shares: Arc::new(crate::vfs::sync::Mutex::new(None)),
+            io_done: Arc::new(crate::vfs::sync::Mutex::new(Vec::new())),
+            watch_res: Arc::new(crate::vfs::sync::Mutex::new(Vec::new())),
             net_users: HashMap::new(),
             side_drop: None,
             hover_dir: None,
@@ -1363,7 +1399,7 @@ impl App {
             tasks_open: false,
             h2: app_h2::H2::default(),
             quit_ask: false,
-            trash_rows: Arc::new(std::sync::Mutex::new(Vec::new())),
+            trash_rows: Arc::new(crate::vfs::sync::Mutex::new(Vec::new())),
             trash_job: None,
             confirm_purge: None,
             confirm_run: None,
@@ -1373,8 +1409,8 @@ impl App {
             term_shell: String::new(),
             cfg_save: SaveDebounce::default(),
             vis_state,
-            watch_paths: Arc::new(std::sync::Mutex::new(Vec::new())),
-            #[cfg(not(target_arch = "wasm32"))]
+            watch_paths: Arc::new(crate::vfs::sync::Mutex::new(Vec::new())),
+            #[cfg(not(web_st))]
             watch_wake: None,
             host_key: None,
             net_last: None,
@@ -1383,6 +1419,12 @@ impl App {
             theme_anim: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            hist_jobs: 0,
+            sys_clip: false,
+            gone_pending: false,
+            batch_seq: 0,
+            last_batch: 0,
+            io_jobs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             conflict: None,
             closed_tabs: Vec::new(),
             rename: None,
@@ -1697,7 +1739,7 @@ fn split_ext(name: &str) -> (&str, &str) {
     }
 }
 
-/// Expande {nombre}, {n}, {n:ANCHO}, {fecha} y {padre} de la plantilla.
+/// Expande {nombre}, {n}, {n:ANCHO}, {fecha} y {padre} de la plantilla (o {name}, {date}, {parent}).
 fn expand_template(tpl: &str, stem: &str, n: usize, date: &str, parent: &str) -> String {
     let mut out = String::new();
     let mut rest = tpl;
@@ -1709,9 +1751,10 @@ fn expand_template(tpl: &str, stem: &str, n: usize, date: &str, parent: &str) ->
         };
         let key = &rest[a + 1..a + b];
         match key {
-            "nombre" => out.push_str(stem),
-            "fecha" => out.push_str(date),
-            "padre" => out.push_str(parent),
+            // los nombres de las etiquetas también en inglés (la pista se traduce)
+            "nombre" | "name" => out.push_str(stem),
+            "fecha" | "date" => out.push_str(date),
+            "padre" | "parent" => out.push_str(parent),
             "n" => out.push_str(&n.to_string()),
             k if k.starts_with("n:") => match k[2..].parse::<usize>() {
                 Ok(w) if w <= 12 => out.push_str(&format!("{n:0w$}")),
@@ -1992,6 +2035,10 @@ impl eframe::App for App {
         // ventanas ocultas) y resincronizar el vídeo de la vista previa
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         if focused && !self.was_focused {
+            // ¿se ha copiado algún archivo en otra aplicación? (puede lanzar wl-paste/xclip: en un hilo)
+            if !crate::vfs::WEB {
+                self.spawn_io(tools::clip_get_files, |a, r| a.sys_clip = r.is_some_and(|(v, _)| !v.is_empty()));
+            }
             // lo que se dejó de consultar sin foco se pone al día ya
             self.net_check = Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now);
             ctx.request_repaint();
@@ -2125,9 +2172,13 @@ impl eframe::App for App {
         if self.cfg_save.pending() {
             let now = ctx.input(|i| i.time);
             if self.cfg_save.due(now) {
-                if let Err(e) = self.cfg.try_save() {
-                    self.say(tf("No se pudo guardar la configuración: {}", &[&e]), true);
-                }
+                // el cerrojo y los `fsync` no se hacen en el hilo de la interfaz
+                let (seq, text) = self.cfg.snapshot();
+                self.spawn_io(move || crate::config::Config::write_snapshot(seq, &text), |a, r| {
+                    if let Err(e) = r {
+                        a.say(tf("No se pudo guardar la configuración: {}", &[&e]), true);
+                    }
+                });
             } else {
                 ctx.request_repaint_after(Duration::from_millis(250));
             }

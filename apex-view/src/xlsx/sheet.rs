@@ -69,11 +69,15 @@ pub(crate) struct Sheet {
     pub merges: Vec<(u32, u32, u32, u32)>,
     pub drawing: Option<String>,
     pub anchors: Vec<Anchor>,
+    /// It has cells past [`MAX_ROWS`] or [`MAX_COLS`] that are not shown.
+    pub clipped: bool,
+    /// Its name (the tab's), when the format gives it.
+    pub name: String,
 }
 
 impl Sheet {
     pub fn new(default_w: f32, default_h: f32) -> Sheet {
-        Sheet { cells: Vec::new(), cols: HashMap::new(), rows: HashMap::new(), default_w, default_h, grid: true, merges: Vec::new(), drawing: None, anchors: Vec::new() }
+        Sheet { cells: Vec::new(), cols: HashMap::new(), rows: HashMap::new(), default_w, default_h, grid: true, merges: Vec::new(), drawing: None, anchors: Vec::new(), clipped: false, name: String::new() }
     }
 }
 
@@ -187,6 +191,7 @@ fn read_sheet(book: &Book, part: &str, limits: &Limits) -> Result<Sheet, Error> 
                     if row >= MAX_ROWS {
                         // The rest of the cells are not shown: on to what
                         // follows them.
+                        sh.clipped = true;
                         let at = base + r.pos();
                         match memchr::memmem::find(&src.as_bytes()[at..], b"</sheetData>").or_else(|| memchr::memmem::find(&src.as_bytes()[at..], b"sheetData>")) {
                             Some(k) => {
@@ -210,6 +215,9 @@ fn read_sheet(book: &Book, part: &str, limits: &Limits) -> Result<Sheet, Error> 
                     next_col = cc.saturating_add(1);
                     let xf = s.and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
                     let ty = ty.map(|v| v.into_owned()).unwrap_or_default();
+                    if (rr >= MAX_ROWS || cc >= MAX_COLS) && !empty {
+                        sh.clipped = true;
+                    }
                     if rr < MAX_ROWS && cc < MAX_COLS && sh.cells.len() < MAX_CELLS {
                         if empty {
                             sh.cells.push(Cell { row: rr, col: cc, xf, val: None });
@@ -489,7 +497,7 @@ pub(crate) fn draw(sh: &Sheet, styles: &Styles, numbers: &Numbers, fonts: &mut F
             items.push(Item::Image { x: p.x, y: p.y, w: p.w, h: p.h, key: key.clone() });
         }
     }
-    Page { width, height, background: None, items, text }
+    Page { width, height, background: None, items, text, clipped: sh.clipped }
 }
 
 /// A cell's text as shown, its colour from the format, and whether it is

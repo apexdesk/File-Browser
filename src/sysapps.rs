@@ -73,6 +73,10 @@ pub fn set_default(c: &Choices, app: &App) -> Result<Defaulted, String> {
     {
         return win::make_default(&c.mime, &app.id);
     }
+    #[cfg(target_os = "macos")]
+    {
+        return mac::set_default(&c.mime, &app.id).map(|()| Defaulted::Done);
+    }
     #[allow(unreachable_code)]
     {
         let _ = (c, app);
@@ -86,6 +90,21 @@ pub fn load_icon(app: &App, px: u32) -> Option<crate::thumbs::Decoded> {
     {
         let p = fd::icon_path(&app.icon)?;
         return crate::thumbs::guarded(|| crate::thumbs::decode_image(&p, px)).flatten();
+    }
+    // Windows (el ejecutable del programa) y macOS (el paquete .app): el icono que muestra el sistema
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let p = Path::new(&app.id);
+        if !p.is_absolute() || std::fs::metadata(p).is_err() {
+            return None;
+        }
+        let d = crate::sysicons::path_icon(&app.id)?;
+        if d.w as u32 <= px && d.h as u32 <= px {
+            return Some(d);
+        }
+        let img = image::RgbaImage::from_raw(d.w as u32, d.h as u32, d.rgba)?;
+        let img = image::DynamicImage::ImageRgba8(img).thumbnail(px, px).into_rgba8();
+        return Some(crate::thumbs::Decoded { w: img.width() as usize, h: img.height() as usize, rgba: img.into_raw() });
     }
     #[allow(unreachable_code)]
     {
@@ -1005,7 +1024,8 @@ pub fn set_default_in(env: &XdgEnv, mime: &str, id: &str) -> Result<(), String> 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
 mod fd {
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use crate::vfs::sync::Mutex;
 
     /// idioma, sello de las carpetas (`stamp`) y catálogo
     type Cached = (String, Vec<Option<std::time::SystemTime>>, Arc<Catalog>);
@@ -1392,11 +1412,54 @@ mod mac {
         fn CFArrayGetCount(a: CFRef) -> isize;
         fn CFArrayGetValueAtIndex(a: CFRef, i: isize) -> CFRef;
         fn CFRelease(cf: CFRef);
+        fn CFStringCreateWithBytes(alloc: CFRef, bytes: *const u8, len: isize, encoding: u32, external: u8) -> CFRef;
+        fn CFBundleCreate(alloc: CFRef, url: CFRef) -> CFRef;
+        fn CFBundleGetIdentifier(bundle: CFRef) -> CFRef;
     }
     #[link(name = "CoreServices", kind = "framework")]
     unsafe extern "C" {
         fn LSCopyApplicationURLsForURL(url: CFRef, roles: u32) -> CFRef;
         fn LSCopyDefaultApplicationURLForURL(url: CFRef, roles: u32, err: *mut CFRef) -> CFRef;
+        fn LSSetDefaultRoleHandlerForContentType(uti: CFRef, roles: u32, bundle_id: CFRef) -> i32;
+        fn UTTypeCreatePreferredIdentifierForTag(class: CFRef, tag: CFRef, conforming: CFRef) -> CFRef;
+    }
+
+    fn cfstr(s: &str) -> CFRef {
+        // SAFETY: bytes UTF-8 con su longitud; el CFString devuelto lo libera quien lo pide.
+        unsafe { CFStringCreateWithBytes(std::ptr::null(), s.as_ptr(), s.len() as isize, 0x0800_0100, 0) }
+    }
+
+    /// Fija la aplicación (paquete .app en `app`) para los archivos con la extensión `ext`.
+    pub fn set_default(ext: &str, app: &str) -> Result<(), String> {
+        use std::os::unix::ffi::OsStrExt;
+        if ext.is_empty() {
+            return Err(crate::i18n::t("no disponible en este sistema").into());
+        }
+        let bytes = Path::new(app).as_os_str().as_bytes();
+        // SAFETY: cada objeto creado o copiado se libera una vez; el identificador del paquete es del
+        // paquete (no se libera aparte).
+        unsafe {
+            let class = cfstr("public.filename-extension");
+            let tag = cfstr(ext);
+            let uti = UTTypeCreatePreferredIdentifierForTag(class, tag, std::ptr::null());
+            CFRelease(class);
+            CFRelease(tag);
+            if uti.is_null() {
+                return Err(crate::i18n::t("no disponible en este sistema").into());
+            }
+            let url = CFURLCreateFromFileSystemRepresentation(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize, 1);
+            let bundle = if url.is_null() { std::ptr::null() } else { CFBundleCreate(std::ptr::null(), url) };
+            let id = if bundle.is_null() { std::ptr::null() } else { CFBundleGetIdentifier(bundle) };
+            let st = if id.is_null() { -1 } else { LSSetDefaultRoleHandlerForContentType(uti, LS_ROLES_ALL, id) };
+            if !bundle.is_null() {
+                CFRelease(bundle);
+            }
+            if !url.is_null() {
+                CFRelease(url);
+            }
+            CFRelease(uti);
+            if st == 0 { Ok(()) } else { Err(crate::i18n::tf("Error de macOS {}", &[&st])) }
+        }
     }
 
     fn url_path(u: CFRef) -> Option<PathBuf> {
@@ -1471,7 +1534,10 @@ mod mac {
             }
         }
         others.sort_by_cached_key(|a| a.name.to_lowercase());
-        Choices { mime: String::new(), type_name: String::new(), recommended: rec, others, can_default: false }
+        // la predeterminada se fija por extensión (su tipo UTI)
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let can_default = !ext.is_empty();
+        Choices { mime: ext, type_name: String::new(), recommended: rec, others, can_default }
     }
 }
 

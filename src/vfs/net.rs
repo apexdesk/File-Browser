@@ -2,31 +2,40 @@
 //! relativas (`../api/...`) quedan dentro del token.
 //!
 //! Casi todas son síncronas (el programa espera la respuesta, como con un disco). Una petición síncrona
-//! no admite plazo (`timeout`) en la página principal: el navegador lo prohíbe (InvalidAccessError); el
-//! servidor corta las suyas. Las subidas de archivos elegidos o soltados van aparte, asíncronas y desde
+//! no admite plazo (`timeout`) ni respuesta binaria en la página principal: el navegador lo prohíbe
+//! (InvalidAccessError); el servidor corta las suyas. Desde un hilo (Worker, variante `web_mt`) sí: ahí
+//! llevan plazo y los bytes llegan tal cual. Las subidas de archivos elegidos o soltados van aparte, asíncronas y desde
 //! el propio archivo del navegador (sin copiarlo a memoria), con progreso y botón de cancelar.
 use crate::i18n::{t, tf};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::XmlHttpRequest;
 
-thread_local! {
-    static WRITABLE: Cell<bool> = const { Cell::new(false) };
-    /// Tope de subida del servidor (`/api/info`), preguntado la primera vez; `u64::MAX` si no lo dice.
-    static MAX_UPLOAD: Cell<Option<u64>> = const { Cell::new(None) };
-}
+/// Compartidos por todos los hilos.
+static WRITABLE: AtomicBool = AtomicBool::new(false);
+/// Tope de subida del servidor (`/api/info`), preguntado la primera vez; 0 mientras no se sabe y
+/// `u64::MAX` si no lo dice.
+static MAX_UPLOAD: AtomicU64 = AtomicU64::new(0);
+
+/// Plazo de una petición desde un hilo: sin respuesta en este tiempo, se da por perdida la conexión.
+const TIMEOUT_MS: u32 = 120_000;
 
 /// Si el servidor deja modificar archivos (`--write`); se sabe al arrancar.
 pub fn writable() -> bool {
-    WRITABLE.get()
+    WRITABLE.load(Ordering::Relaxed)
 }
 
 pub fn set_writable(w: bool) {
-    WRITABLE.set(w);
+    WRITABLE.store(w, Ordering::Relaxed);
+}
+
+fn known_max() -> Option<u64> {
+    Some(MAX_UPLOAD.load(Ordering::Relaxed)).filter(|m| *m != 0)
 }
 
 pub fn now() -> f64 {
@@ -53,9 +62,15 @@ fn read_only() -> io::Error {
 fn xhr(method: &str, url: &str) -> io::Result<XmlHttpRequest> {
     let x = XmlHttpRequest::new().map_err(|_| net_err())?;
     x.open_with_async(method, url, false).map_err(|_| net_err())?;
-    // los bytes llegan como texto con un solo carácter por byte (no se puede pedir un búfer en una
-    // petición síncrona de la página principal)
-    x.override_mime_type("text/plain; charset=x-user-defined").map_err(|_| net_err())?;
+    if crate::vfs::is_main() {
+        // los bytes llegan como texto con un solo carácter por byte (no se puede pedir un búfer en una
+        // petición síncrona de la página principal)
+        x.override_mime_type("text/plain; charset=x-user-defined").map_err(|_| net_err())?;
+    } else {
+        // en un hilo: los bytes tal cual y con plazo
+        x.set_response_type(web_sys::XmlHttpRequestResponseType::Arraybuffer);
+        x.set_timeout(TIMEOUT_MS);
+    }
     // el servidor exige esta cabecera a las peticiones que modifican (una página ajena no puede ponerla)
     x.set_request_header("X-FB", "1").map_err(|_| net_err())?;
     Ok(x)
@@ -63,13 +78,13 @@ fn xhr(method: &str, url: &str) -> io::Result<XmlHttpRequest> {
 
 /// Tope de subida del servidor en bytes (`u64::MAX` si un servidor antiguo no lo publica).
 pub fn max_upload() -> u64 {
-    if let Some(m) = MAX_UPLOAD.get() {
+    if let Some(m) = known_max() {
         return m;
     }
     let Ok(x) = xhr("GET", "../api/info") else { return u64::MAX };
     let Ok(b) = finish(&x, None) else { return u64::MAX };
-    let m = serde_json::from_slice::<serde_json::Value>(&b).ok().and_then(|v| v.get("max_upload").and_then(|m| m.as_u64())).unwrap_or(u64::MAX);
-    MAX_UPLOAD.set(Some(m));
+    let m = serde_json::from_slice::<serde_json::Value>(&b).ok().and_then(|v| v.get("max_upload").and_then(|m| m.as_u64())).unwrap_or(u64::MAX).max(1);
+    MAX_UPLOAD.store(m, Ordering::Relaxed);
     m
 }
 
@@ -89,7 +104,7 @@ fn status_err(code: u16, body: &[u8]) -> io::Error {
         (_, "unreadable") => (K::PermissionDenied, t("hay una subcarpeta que no se puede leer")),
         (_, "not_empty") => (K::DirectoryNotEmpty, t("la carpeta no está vacía")),
         (405, _) | (_, "read_only") => (K::PermissionDenied, t("el servidor es de solo lectura")),
-        (413, _) => return too_large(MAX_UPLOAD.get().unwrap_or(u64::MAX)),
+        (413, _) => return too_large(known_max().unwrap_or(u64::MAX)),
         (409 | 412, _) => (K::AlreadyExists, t("ya existe")),
         (401 | 403, _) => (K::PermissionDenied, t("sin permiso")),
         (404, _) => (K::NotFound, t("no existe")),
@@ -104,6 +119,9 @@ fn status_err(code: u16, body: &[u8]) -> io::Error {
 }
 
 fn bytes_of(x: &XmlHttpRequest) -> Vec<u8> {
+    if x.response_type() == web_sys::XmlHttpRequestResponseType::Arraybuffer {
+        return x.response().ok().filter(|r| !r.is_null()).map(|r| js_sys::Uint8Array::new(&r).to_vec()).unwrap_or_default();
+    }
     x.response_text().ok().flatten().unwrap_or_default().encode_utf16().map(|u| (u & 0xff) as u8).collect()
 }
 
@@ -123,10 +141,8 @@ fn finish(x: &XmlHttpRequest, body: Option<&[u8]>) -> io::Result<Vec<u8>> {
     Ok(bytes_of(x))
 }
 
-thread_local! {
-    /// Carpetas recortadas de las que ya se avisó (una vez por sesión).
-    static TRUNC_SEEN: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-}
+/// Carpetas recortadas de las que ya se avisó (una vez por sesión).
+static TRUNC_SEEN: crate::vfs::sync::Mutex<Option<HashSet<String>>> = crate::vfs::sync::Mutex::new(None);
 
 /// Entradas de una carpeta: (nombre, es carpeta, tamaño, fecha). Si el servidor la recorta (demasiadas
 /// entradas) se avisa una vez.
@@ -141,7 +157,7 @@ pub fn list(path: &str) -> io::Result<Vec<(String, bool, u64, i64)>> {
         let Some(n) = e.get("n").and_then(|n| n.as_str()) else { continue };
         out.push((n.to_string(), e.get("d").and_then(|d| d.as_bool()).unwrap_or(false), e.get("s").and_then(|s| s.as_u64()).unwrap_or(0), e.get("m").and_then(|m| m.as_i64()).unwrap_or(0)));
     }
-    if v.get("truncated").and_then(|t| t.as_bool()).unwrap_or(false) && TRUNC_SEEN.with_borrow_mut(|s| s.insert(path.to_string())) {
+    if v.get("truncated").and_then(|t| t.as_bool()).unwrap_or(false) && TRUNC_SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(path.to_string()) {
         notice(&tf("Esta carpeta tiene demasiadas entradas: solo se muestran las primeras {}.", &[&out.len()]));
     }
     Ok(out)
@@ -363,6 +379,11 @@ fn bar_hide() {
 
 /// Aviso breve sobre la página (unos segundos), para lo que no pasa por un diálogo de la aplicación.
 pub fn notice(text: &str) {
+    #[cfg(web_mt)]
+    if !crate::vfs::is_main() {
+        crate::vfs::post_notice(text.to_string());
+        return;
+    }
     let Some(w) = web_sys::window() else { return };
     let Some(doc) = w.document() else { return };
     let Ok(div) = doc.create_element("div") else { return };
@@ -421,6 +442,11 @@ pub fn pick_files(ctx: egui::Context) {
         let _ = body.append_child(&input);
     }
     input.click();
+}
+
+/// Dirección (relativa a la página) con la que el navegador lee un archivo del servidor.
+pub fn file_url(path: &str) -> String {
+    format!("../{}", url_path(path))
 }
 
 /// Abre un archivo del servidor en una pestaña nueva (el navegador lo muestra o lo descarga).

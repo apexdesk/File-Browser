@@ -47,6 +47,15 @@ impl Stream {
         Stream::Tls(Box::new(rustls::StreamOwned::new(conn, Sock { tcp, deadline: None })))
     }
 
+    /// El socket de la conexión (para apuntarla como candidata a desalojo mientras espera).
+    pub fn tcp(&self) -> Option<&std::net::TcpStream> {
+        match self {
+            Stream::Plain(s) => Some(&s.tcp),
+            #[cfg(feature = "tls")]
+            Stream::Tls(s) => Some(&s.sock.tcp),
+        }
+    }
+
     fn sock(&mut self) -> &mut Sock {
         match self {
             Stream::Plain(s) => s,

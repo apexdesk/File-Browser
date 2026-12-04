@@ -109,7 +109,7 @@ impl App {
             self.shot.prev = true;
             let dst = PathBuf::from(std::env::var("FB_TASKS").unwrap_or_default());
             let _ = crate::vfs::fs::create_dir_all(&dst);
-            let srcs: Vec<PathBuf> = self.entries.iter().map(|e| self.cwd.join(&*e.name)).collect();
+            let srcs: Vec<PathBuf> = self.entries.iter().map(|e| e.path_in(&self.cwd)).collect();
             for _ in 0..3 {
                 self.start_op(Op::Copy { srcs: srcs.clone(), dst: dst.clone(), mv: false, policy: Policy::Rename }, OpMeta::Other);
             }
@@ -265,7 +265,7 @@ impl App {
                     if let (Some(src), Some(dst)) = (std::env::var_os("FB_COPY_SRC"), std::env::var_os("FB_COPY_DST")) {
                         self.start_op(
                             Op::Copy { srcs: vec![PathBuf::from(src)], dst: PathBuf::from(dst), mv: false, policy: Policy::Rename },
-                            OpMeta::Copy { mv: false, replay: false },
+                            OpMeta::Copy { mv: false, replay: false, batch: 0 },
                         );
                     }
                 }

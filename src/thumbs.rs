@@ -9,7 +9,8 @@ use std::process::{Command, Stdio};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, MutexGuard, OnceLock};
+use crate::vfs::sync::Mutex;
 
 pub const THUMB: u32 = 160;
 const CACHE_CAP: usize = 700;
@@ -122,6 +123,8 @@ struct State {
 struct Shared {
     st: Mutex<State>,
     cv: Condvar,
+    /// se ha soltado `Thumbs`: los hilos terminan en cuanto acaban lo que tienen entre manos
+    stop: std::sync::atomic::AtomicBool,
 }
 
 pub struct Thumbs {
@@ -130,8 +133,8 @@ pub struct Thumbs {
     cache: HashMap<u64, (egui::TextureHandle, u64)>,
     failed: HashSet<u64>,
     frame: u64,
-    /// sin hilos (navegador): las miniaturas se decodifican aquí, unas pocas por fotograma
-    #[cfg(target_arch = "wasm32")]
+    /// sin hilos (navegador `web_st`): las miniaturas se decodifican aquí, unas pocas por fotograma
+    #[cfg(web_st)]
     tx: Sender<(u64, Out)>,
 }
 
@@ -149,14 +152,33 @@ fn have_cmd(name: &'static str, cell: &'static OnceLock<bool>) -> bool {
 }
 
 #[cfg(not(target_os = "android"))]
-fn have_ffmpeg() -> bool {
+pub(crate) fn have_ffmpeg() -> bool {
     static C: OnceLock<bool> = OnceLock::new();
     have_cmd("ffmpeg", &C)
 }
 
+/// Orden de ImageMagick: `magick` (7) o, si no está, `convert` (6, el de muchas distribuciones).
+/// En Windows `convert.exe` es otra cosa (convierte FAT a NTFS): allí sólo `magick`.
+fn magick_bin() -> Option<&'static str> {
+    static C7: OnceLock<bool> = OnceLock::new();
+    static C6: OnceLock<bool> = OnceLock::new();
+    if have_cmd("magick", &C7) {
+        Some("magick")
+    } else if !cfg!(windows) && have_cmd("convert", &C6) {
+        Some("convert")
+    } else {
+        None
+    }
+}
+
 fn have_magick() -> bool {
-    static C: OnceLock<bool> = OnceLock::new();
-    have_cmd("magick", &C)
+    magick_bin().is_some()
+}
+
+/// ¿Necesita esta extensión ImageMagick y no está instalado? (para decirlo en vez de «dañada»)
+pub fn needs_magick(ext: &str) -> bool {
+    let e = ext.to_ascii_lowercase();
+    magick_coder(&e).is_some() && !matches!(e.as_str(), "tif" | "tiff") && !have_magick()
 }
 
 fn run_capture(cmd: Command) -> Option<Vec<u8>> {
@@ -280,7 +302,7 @@ fn magick_frame(path: &Path, max: u32) -> Option<Decoded> {
         return None;
     }
     let f = open_regular(path)?;
-    let mut c = Command::new("magick");
+    let mut c = Command::new(magick_bin()?);
     c.args(magick_args(coder, max));
     #[cfg(not(target_arch = "wasm32"))]
     let stdin = Stdio::from(f);
@@ -326,7 +348,7 @@ fn exif_orientation(path: &Path) -> u8 {
 }
 
 /// Orientación EXIF a partir del principio de un JPEG.
-fn exif_orientation_in(b: &[u8]) -> u8 {
+pub(crate) fn exif_orientation_in(b: &[u8]) -> u8 {
     let n = b.len();
     if n < 12 || b[0] != 0xFF || b[1] != 0xD8 {
         return 1;
@@ -372,7 +394,7 @@ fn exif_orientation_in(b: &[u8]) -> u8 {
     1
 }
 
-fn orient(img: image::RgbaImage, o: u8) -> image::RgbaImage {
+pub(crate) fn orient(img: image::RgbaImage, o: u8) -> image::RgbaImage {
     use image::imageops::{flip_horizontal, flip_vertical, rotate180, rotate270, rotate90};
     match o {
         2 => flip_horizontal(&img),
@@ -392,8 +414,28 @@ pub fn thumbable(kind: crate::fsys::Kind, ext: &str) -> bool {
     match kind {
         Kind::Image | Kind::Video => true,
         Kind::Doc => crate::docview::is_doc_ext(ext) || crate::comic::is_comic_ext(ext) || ext.eq_ignore_ascii_case("epub"),
+        // modelos 3D: una vista dibujada por software
+        Kind::Other => crate::mesh3d::is_mesh_ext(ext),
         _ => false,
     }
+}
+
+/// Miniatura de un modelo 3D (sólo los no muy grandes: cargarlo entero cuesta).
+fn mesh_thumb(path: &Path, max: u32) -> Option<Decoded> {
+    if crate::vfs::fs::metadata(path).ok()?.len() > 24 << 20 {
+        return None;
+    }
+    let m = crate::mesh3d::load(path).ok()?;
+    let side = (max as usize).clamp(32, 512);
+    // fondo transparente: se dibuja sobre un gris neutro y se recorta luego
+    let bg = [1u8, 2, 3];
+    let mut rgba = crate::mesh3d::render(&m, -0.6, 0.5, 1.0, [0.0, 0.0], false, side, side, bg, [110, 140, 210], true);
+    for p in rgba.chunks_exact_mut(4) {
+        if p[..3] == bg {
+            p[3] = 0;
+        }
+    }
+    Some(Decoded { w: side, h: side, rgba })
 }
 
 /// Decodifica una imagen/SVG/vídeo a RGBA limitando el lado mayor a `max`.
@@ -424,8 +466,10 @@ pub fn decode_image_cancel(path: &Path, max: u32, cancel: &dyn Fn() -> bool) -> 
         e if crate::comic::is_comic_ext(e) => return crate::comic::thumb(path, max),
         "epub" => return crate::rich::epub_cover(path, max),
         e if is_video_ext(e) => return ffmpeg_frame(path, max, true),
+        e if crate::mesh3d::is_mesh_ext(e) => return mesh_thumb(path, max),
         e if crate::imgx::handles(e) => return crate::imgx::decode(path, e, max).or_else(|| magick_frame(path, max)),
-        "png" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "ico" => {}
+        "jxl" => return decode_jxl(path, max),
+        "png" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "ico" | "exr" | "hdr" => {}
         _ => return ffmpeg_frame(path, max, false).or_else(|| magick_frame(path, max)),
     }
     let md = crate::vfs::fs::metadata(path).ok()?;
@@ -434,8 +478,78 @@ pub fn decode_image_cancel(path: &Path, max: u32, cancel: &dyn Fn() -> bool) -> 
     }
     let Some(img) = decode_limited(path, max) else { return magick_frame(path, max) };
     let img = if img.width() > max || img.height() > max { img.thumbnail(max, max) } else { img };
-    let rgba = img.into_rgba8();
+    // HDR y EXR traen luz lineal sin tope: se comprime a pantalla (Reinhard) en vez de recortar a blanco
+    let rgba = match img {
+        image::DynamicImage::ImageRgb32F(_) | image::DynamicImage::ImageRgba32F(_) => tonemap(&img.into_rgba32f()),
+        img => img.into_rgba8(),
+    };
     Some(Decoded { w: rgba.width() as usize, h: rgba.height() as usize, rgba: rgba.into_raw() })
+}
+
+/// Lineal → sRGB de 8 bits.
+fn srgb8(v: f32) -> u8 {
+    let v = v.clamp(0.0, 1.0);
+    let s = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+    (s * 255.0 + 0.5) as u8
+}
+
+/// Imagen de rango alto (lineal) a 8 bits: exposición según la luminancia media (logarítmica) y curva
+/// de Reinhard.
+fn tonemap(img: &image::Rgba32FImage) -> image::RgbaImage {
+    let px = img.as_raw();
+    let mut acc = 0f64;
+    let mut n = 0usize;
+    for c in px.chunks_exact(4).step_by(7) {
+        let l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        if l.is_finite() {
+            acc += (l.max(0.0) as f64 + 1e-4).ln();
+            n += 1;
+        }
+    }
+    let avg = if n > 0 { (acc / n as f64).exp() as f32 } else { 0.18 };
+    let k = 0.18 / avg.max(1e-4);
+    let out: Vec<u8> = px
+        .chunks_exact(4)
+        .flat_map(|c| {
+            let f = |v: f32| {
+                let v = if v.is_finite() { v.max(0.0) * k } else { 0.0 };
+                srgb8(v / (1.0 + v))
+            };
+            [f(c[0]), f(c[1]), f(c[2]), (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8]
+        })
+        .collect();
+    image::RgbaImage::from_raw(img.width(), img.height(), out).unwrap_or_default()
+}
+
+/// JPEG XL (jxl-oxide): el primer fotograma, ya en sRGB, reducido a `max`.
+pub(crate) fn decode_jxl(path: &Path, max: u32) -> Option<Decoded> {
+    let md = crate::vfs::fs::metadata(path).ok()?;
+    if md.len() > 256 << 20 {
+        return None;
+    }
+    let data = crate::vfs::fs::read(path).ok()?;
+    let img = jxl_oxide::JxlImage::builder().read(std::io::Cursor::new(&data)).ok()?;
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 || w as u64 * h as u64 > 100_000_000 {
+        return None;
+    }
+    let _heavy = (w as u64 * h as u64 * 16 > 48 << 20).then(|| lock(&HEAVY));
+    let fb = img.render_frame(0).ok()?.image_all_channels();
+    let (fw, fh, ch) = (fb.width(), fb.height(), fb.channels().max(1));
+    let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    let rgba: Vec<u8> = fb
+        .buf()
+        .chunks_exact(ch)
+        .flat_map(|c| match ch {
+            1 => [to8(c[0]), to8(c[0]), to8(c[0]), 255],
+            2 => [to8(c[0]), to8(c[0]), to8(c[0]), to8(c[1])],
+            3 => [to8(c[0]), to8(c[1]), to8(c[2]), 255],
+            _ => [to8(c[0]), to8(c[1]), to8(c[2]), to8(c[3])],
+        })
+        .collect();
+    let im = image::RgbaImage::from_raw(fw as u32, fh as u32, rgba)?;
+    let im = if im.width() > max || im.height() > max { image::DynamicImage::ImageRgba8(im).thumbnail(max, max).into_rgba8() } else { im };
+    Some(Decoded { w: im.width() as usize, h: im.height() as usize, rgba: im.into_raw() })
 }
 
 /// Imágenes grandes: de una en una entre todos los hilos (la memoria de 6 a la vez no cabe).
@@ -451,7 +565,12 @@ fn decode_limited(path: &Path, max: u32) -> Option<image::DynamicImage> {
     let _heavy = (w as u64 * h as u64 * 4 > 48 << 20).then(|| lock(&HEAVY));
     let mut r = open_image(path).ok()?;
     r.limits(lim);
-    r.decode().ok()
+    // con la orientación que diga su EXIF (PNG, WebP, TIFF y AVIF también la llevan)
+    let mut dec = r.into_decoder().ok()?;
+    let o = image::ImageDecoder::orientation(&mut dec).unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(dec).ok()?;
+    img.apply_orientation(o);
+    Some(img)
 }
 
 fn decode_jpeg(path: &Path, max: u32) -> Option<Decoded> {
@@ -505,20 +624,25 @@ pub fn decode_jpeg_from<R: std::io::Read>(r: R, max: u32, orientation: u8) -> Op
 impl Thumbs {
     pub fn new(ctx: &egui::Context) -> Self {
         install_panic_hook();
-        let shared = Arc::new(Shared { st: Mutex::new(State::default()), cv: Condvar::new() });
+        let shared = Arc::new(Shared { st: Mutex::new(State::default()), cv: Condvar::new(), stop: std::sync::atomic::AtomicBool::new(false) });
+        #[cfg(not(target_arch = "wasm32"))]
+        disk::prune_later();
         let (tx, rx) = channel();
         let n = crate::vfs::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 6);
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(web_st)]
         let n = {
             let _ = (n, ctx);
             0
         };
         for _ in 0..n {
-            let (sh, tx, ctx): (Arc<Shared>, Sender<_>, egui::Context) = (shared.clone(), tx.clone(), ctx.clone());
+            let (sh, tx, ctx): (Arc<Shared>, Sender<_>, crate::vfs::Ctx) = (shared.clone(), tx.clone(), crate::vfs::bg(ctx));
             spawn_decoder("miniaturas", move || loop {
                 let req = {
                     let mut st = lock(&sh.st);
                     loop {
+                        if sh.stop.load(Ordering::Acquire) {
+                            return;
+                        }
                         if let Some(r) = st.queue.pop() {
                             st.inflight.insert(r.key);
                             break r;
@@ -533,13 +657,13 @@ impl Thumbs {
                 ctx.request_repaint();
             });
         }
-        Thumbs { shared, rx, cache: HashMap::new(), failed: HashSet::new(), frame: 0, #[cfg(target_arch = "wasm32")] tx }
+        Thumbs { shared, rx, cache: HashMap::new(), failed: HashSet::new(), frame: 0, #[cfg(web_st)] tx }
     }
 
     /// Recoge resultados y los sube a la GPU (acotado por frame).
     pub fn pump(&mut self, ctx: &egui::Context) {
         self.frame += 1;
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(web_st)]
         self.decode_some(ctx);
         let mut n = 0;
         while n < 24 {
@@ -574,8 +698,8 @@ impl Thumbs {
         }
     }
 
-    /// Decodifica un par de miniaturas pendientes (en el navegador no hay hilos que lo hagan).
-    #[cfg(target_arch = "wasm32")]
+    /// Decodifica un par de miniaturas pendientes (en el navegador sin hilos no hay quien lo haga).
+    #[cfg(web_st)]
     fn decode_some(&mut self, ctx: &egui::Context) {
         for _ in 0..2 {
             let req = {
@@ -623,18 +747,121 @@ impl Thumbs {
     }
 }
 
+impl Drop for Thumbs {
+    fn drop(&mut self) {
+        // los hilos del grupo terminan (no se quedan esperando trabajo para siempre)
+        self.shared.stop.store(true, Ordering::Release);
+        lock(&self.shared.st).queue.clear();
+        self.shared.cv.notify_all();
+    }
+}
+
 /// Una miniatura en un hilo del grupo: con plazo, cancelable si deja de quererse y con los pánicos
-/// del decodificador contenidos (el archivo queda como fallido y no se reintenta).
+/// del decodificador contenidos (el archivo queda como fallido y no se reintenta). Las que se
+/// hicieron en otra sesión se leen de la caché en disco (vídeo, RAW, PDF… cuestan mucho rehacerlas).
 fn thumb_job(sh: &Shared, req: &Request) -> Out {
     // los archivos de un servidor SFTP no se descargan sólo para la miniatura
     if crate::sftp::is_remote(&req.path) {
         return Out::Failed;
     }
+    // en la web, una imagen enorme habría que bajarla entera sólo para la miniatura
+    if crate::vfs::WEB && crate::vfs::fs::metadata(&req.path).map(|m| m.len() > 16 << 20).unwrap_or(true) {
+        return Out::Failed;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let dk = disk::key(&req.path);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(d) = dk.as_deref().and_then(disk::load) {
+        return Out::Done(d);
+    }
     let key = req.key;
     let end = web_time::Instant::now() + THUMB_DEADLINE;
     let gone = || !lock(&sh.st).wanted.contains(&key);
     let cancel = || web_time::Instant::now() > end || gone();
-    job_outcome(guarded(|| decode_image_cancel(&req.path, THUMB, &cancel)), gone)
+    let out = job_outcome(guarded(|| decode_image_cancel(&req.path, THUMB, &cancel)), gone);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (Out::Done(d), Some(k)) = (&out, dk.as_deref()) {
+        disk::store(k, d);
+    }
+    out
+}
+
+/// Caché de miniaturas en disco (`~/.cache/filebrowser/thumbs`): una PNG por archivo, con nombre
+/// sacado de la ruta, el tamaño y la fecha (si el archivo cambia, la miniatura vieja ya no se usa).
+#[cfg(not(target_arch = "wasm32"))]
+mod disk {
+    use super::Decoded;
+    use std::hash::{Hash, Hasher};
+    use std::path::{Path, PathBuf};
+
+    /// Más de esto y se borran las más viejas (cada una ocupa unos 10–40 KB).
+    const MAX_FILES: usize = 20_000;
+    const KEEP_FILES: usize = 15_000;
+
+    fn dir() -> Option<&'static Path> {
+        static D: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        D.get_or_init(|| {
+            let d = dirs::cache_dir()?.join("filebrowser").join("thumbs");
+            std::fs::create_dir_all(&d).ok()?;
+            // son vistas de archivos del usuario: sólo para él
+            crate::fsys::private_dir(&d);
+            Some(d)
+        })
+        .as_deref()
+    }
+
+    pub fn key(p: &Path) -> Option<String> {
+        let d = dir()?;
+        // lo que ya está en la caché no se vuelve a guardar dentro de ella
+        if p.starts_with(d) {
+            return None;
+        }
+        let md = std::fs::metadata(p).ok()?;
+        let t = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (p, md.len(), t, super::THUMB).hash(&mut h);
+        Some(format!("{:016x}", h.finish()))
+    }
+
+    pub fn load(k: &str) -> Option<Decoded> {
+        let f = dir()?.join(format!("{k}.png"));
+        let img = image::load_from_memory_with_format(&std::fs::read(&f).ok()?, image::ImageFormat::Png).ok()?.into_rgba8();
+        Some(Decoded { w: img.width() as usize, h: img.height() as usize, rgba: img.into_raw() })
+    }
+
+    pub fn store(k: &str, d: &Decoded) {
+        let Some(dir) = dir() else { return };
+        let Some(img) = image::RgbaImage::from_raw(d.w as u32, d.h as u32, d.rgba.clone()) else { return };
+        // a un temporal y luego `rename`: otro hilo (u otra ventana) nunca lee una PNG a medias
+        let tmp = dir.join(format!(".{k}.{}.tmp", crate::vfs::pid()));
+        if img.save_with_format(&tmp, image::ImageFormat::Png).is_ok() {
+            if std::fs::rename(&tmp, dir.join(format!("{k}.png"))).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    /// Recorta la caché a las más recientes, en un hilo y un poco después de arrancar.
+    pub fn prune_later() {
+        let _ = std::thread::Builder::new().name("fb-thumbs-gc".into()).spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            let Some(d) = dir() else { return };
+            let Ok(rd) = std::fs::read_dir(d) else { return };
+            let mut v: Vec<(std::time::SystemTime, PathBuf)> = rd
+                .flatten()
+                .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+                .collect();
+            if v.len() <= MAX_FILES {
+                return;
+            }
+            v.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            for (_, p) in v.into_iter().skip(KEEP_FILES) {
+                let _ = std::fs::remove_file(p);
+            }
+        });
+    }
 }
 
 /// Fallida si el decodificador falló o entró en pánico; cancelada si ya no se quería.

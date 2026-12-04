@@ -22,7 +22,8 @@ const MAX_HITS: usize = 300;
 const MAX_VISITED: usize = 200_000;
 const MAX_ZIP_ENTRIES: usize = 200_000;
 const SEARCH_TIME: Duration = Duration::from_secs(3);
-const MAX_PER_IP: usize = 8;
+/// Nombre de los hilos que atienden una conexión (un pánico en ellos no tumba el servidor).
+pub const CONN_THREAD: &str = "fb-conn";
 const FAIL_LIMIT: u32 = 20;
 const FAIL_WINDOW: Duration = Duration::from_secs(60);
 /// Contraseñas fallidas (con el token bueno) por ventana sumando todas las IPs: tope total de intentos
@@ -47,6 +48,8 @@ pub struct Ctx {
     /// `--proxy`: detrás de un intermediario en este mismo equipo (túnel, proxy TLS). Las conexiones que
     /// llegan de 127.0.0.1/::1 no cuentan para el tope por IP y los bloqueos usan `X-Forwarded-For`.
     pub proxy: bool,
+    /// `--max-per-ip`: conexiones simultáneas desde una misma IP
+    pub max_per_ip: usize,
     limiter: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     global_fail: Mutex<(u32, Instant)>,
     /// Sesiones ya autenticadas (cookie aleatoria → alta); ver `route`.
@@ -55,6 +58,12 @@ pub struct Ctx {
     /// Conexiones aún sin autenticar (id → llegada, socket para poder cortarlas).
     pending: Mutex<HashMap<u64, (Instant, TcpStream)>>,
     next_conn: AtomicU64,
+}
+
+/// Cerrojo que sobrevive a un pánico de otro hilo (los de conexión ya no tumban el proceso): un
+/// `Mutex` envenenado no puede dejar sin efecto los topes por IP ni los bloqueos.
+fn lk<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, ()> {
+    Ok(m.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 impl Ctx {
@@ -68,6 +77,7 @@ impl Ctx {
             tls,
             auth: None,
             proxy: false,
+            max_per_ip: 8,
             limiter: Mutex::new(HashMap::new()),
             global_fail: Mutex::new((0, Instant::now())),
             sessions: Mutex::new(HashMap::new()),
@@ -79,14 +89,14 @@ impl Ctx {
 
     fn add_pending(&self, id: u64, s: &TcpStream) {
         let Ok(c) = s.try_clone() else { return };
-        if let Ok(mut m) = self.pending.lock() {
+        if let Ok(mut m) = lk(&self.pending) {
             m.insert(id, (Instant::now(), c));
         }
     }
 
     /// La conexión ya pasó token (y contraseña): deja de ser candidata a desalojo.
     fn authed(&self, id: u64) {
-        if let Ok(mut m) = self.pending.lock() {
+        if let Ok(mut m) = lk(&self.pending) {
             m.remove(&id);
         }
     }
@@ -95,7 +105,7 @@ impl Ctx {
     /// conexiones y no manda nada (o manda un byte cada poco) ya no puede quedarse con todos los huecos:
     /// tendría que abrir `max_conn` conexiones por segundo, y las de quien trae el enlace no se tocan.
     fn evict_stale(&self) -> bool {
-        let Ok(mut m) = self.pending.lock() else { return false };
+        let Ok(mut m) = lk(&self.pending) else { return false };
         let Some((&id, _)) = m.iter().filter(|(_, (t, _))| t.elapsed() >= EVICT_AGE).min_by_key(|(_, (t, _))| *t) else { return false };
         if let Some((_, s)) = m.remove(&id) {
             let _ = s.shutdown(std::net::Shutdown::Both);
@@ -105,7 +115,7 @@ impl Ctx {
 
     fn session_ok(&self, cookie: Option<&str>) -> bool {
         let Some(c) = cookie else { return false };
-        let Ok(m) = self.sessions.lock() else { return false };
+        let Ok(m) = lk(&self.sessions) else { return false };
         c.split(';').filter_map(|kv| kv.trim().split_once('=')).any(|(k, v)| k == SESSION_COOKIE && m.get(v).is_some_and(|t| t.elapsed() < SESSION_TTL))
     }
 
@@ -113,7 +123,7 @@ impl Ctx {
         let mut b = [0u8; 16];
         getrandom::fill(&mut b).ok()?;
         let id: String = b.iter().map(|x| format!("{x:02x}")).collect();
-        let mut m = self.sessions.lock().ok()?;
+        let mut m = lk(&self.sessions).ok()?;
         if m.len() >= MAX_SESSIONS {
             m.retain(|_, t| t.elapsed() < SESSION_TTL);
             if m.len() >= MAX_SESSIONS {
@@ -128,11 +138,11 @@ impl Ctx {
     }
 
     fn global_blocked(&self) -> bool {
-        self.global_fail.lock().is_ok_and(|g| g.0 >= GLOBAL_FAIL_LIMIT && g.1.elapsed() < FAIL_WINDOW)
+        lk(&self.global_fail).is_ok_and(|g| g.0 >= GLOBAL_FAIL_LIMIT && g.1.elapsed() < FAIL_WINDOW)
     }
 
     fn fail_global(&self) {
-        let Ok(mut g) = self.global_fail.lock() else { return };
+        let Ok(mut g) = lk(&self.global_fail) else { return };
         if g.1.elapsed() >= FAIL_WINDOW {
             *g = (0, Instant::now());
         }
@@ -142,9 +152,9 @@ impl Ctx {
     /// Reserva un hueco de conexión para esa IP; `false` si ya tiene demasiadas abiertas.
     fn enter(&self, ip: Option<IpAddr>) -> bool {
         let Some(ip) = self.conn_key(ip) else { return true };
-        let Ok(mut m) = self.per_ip.lock() else { return true };
+        let Ok(mut m) = lk(&self.per_ip) else { return true };
         let n = m.entry(ip).or_insert(0);
-        if *n >= MAX_PER_IP {
+        if *n >= self.max_per_ip {
             return false;
         }
         *n += 1;
@@ -153,7 +163,7 @@ impl Ctx {
 
     fn leave(&self, ip: Option<IpAddr>) {
         let Some(ip) = self.conn_key(ip) else { return };
-        let Ok(mut m) = self.per_ip.lock() else { return };
+        let Ok(mut m) = lk(&self.per_ip) else { return };
         if let Some(n) = m.get_mut(&ip) {
             *n = n.saturating_sub(1);
             if *n == 0 {
@@ -181,13 +191,13 @@ impl Ctx {
 
     fn blocked(&self, ip: Option<IpAddr>) -> bool {
         let Some(ip) = ip.map(ip_key) else { return false };
-        let Ok(m) = self.limiter.lock() else { return false };
+        let Ok(m) = lk(&self.limiter) else { return false };
         m.get(&ip).is_some_and(|(n, t)| *n >= FAIL_LIMIT && t.elapsed() < FAIL_WINDOW)
     }
 
     fn fail(&self, ip: Option<IpAddr>) {
         let Some(ip) = ip.map(ip_key) else { return };
-        let Ok(mut m) = self.limiter.lock() else { return };
+        let Ok(mut m) = lk(&self.limiter) else { return };
         if m.len() > 4096 {
             m.retain(|_, (_, t)| t.elapsed() < FAIL_WINDOW);
             // Tabla llena de IPs recientes: se sueltan primero las que aún no están bloqueadas (las que
@@ -317,7 +327,7 @@ pub fn serve(listener: TcpListener, ctx: Arc<Ctx>, max_conn: usize) {
         ctx.add_pending(id, &s);
         let g = Guard { active: active.clone(), ctx: ctx.clone(), ip, id };
         let ctx = ctx.clone();
-        let r = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || {
+        let r = std::thread::Builder::new().name(CONN_THREAD.into()).stack_size(512 * 1024).spawn(move || {
             let _g = g;
             handle(s, &ctx, id);
         });
@@ -340,18 +350,46 @@ fn handle(tcp: TcpStream, ctx: &Ctx, id: u64) {
         #[cfg(not(feature = "tls"))]
         Some(never) => match *never {},
     };
-    match http::read_request(&mut s) {
-        Ok(req) => {
-            http::set_lang(req.lang);
-            let ip = ctx.client_ip(&req, ip);
-            // si la respuesta se corta a medias no se cierra «limpio»: el cliente debe notar el fallo
-            if route(&mut s, ctx, &req, ip, id).is_ok() {
-                s.finish();
+    // Conexión persistente para GET/HEAD cuya respuesta tiene longitud (listados, el cliente web, archivos):
+    // evita un hilo y un saludo TCP/TLS por petición. Escrituras, respuestas sin longitud (ZIP al vuelo)
+    // y errores cierran como antes. Entre peticiones la conexión vuelve a contar como «sin autenticar»
+    // para el desalojo: una inactiva no retiene un hueco frente a quien llega.
+    let mut served = 0u32;
+    loop {
+        match http::read_request(&mut s) {
+            Ok(req) => {
+                http::set_lang(req.lang);
+                let ip = ctx.client_ip(&req, ip);
+                let want = served < 100 && req.keep && req.leftover.is_empty() && matches!(req.method, Method::Get | Method::Head);
+                http::set_keep(want);
+                // si la respuesta se corta a medias no se cierra «limpio»: el cliente debe notar el fallo
+                if route(&mut s, ctx, &req, ip, id).is_err() {
+                    return;
+                }
+                served += 1;
+                if !(want && http::kept()) {
+                    s.finish();
+                    return;
+                }
+                if s.flush().is_err() {
+                    return;
+                }
+                http::clear_extra();
+                http::set_lang(req.lang);
+                if let Some(t) = s.tcp() {
+                    ctx.add_pending(id, t);
+                }
             }
-        }
-        Err(code) => {
-            let _ = http::error(&mut s, code, false);
-            s.finish();
+            // la siguiente petición no llegó (el cliente cerró o se agotó la espera): sin respuesta
+            Err(_) if served > 0 => {
+                s.finish();
+                return;
+            }
+            Err(code) => {
+                let _ = http::error(&mut s, code, false);
+                s.finish();
+                return;
+            }
         }
     }
 }
@@ -438,8 +476,28 @@ fn route(s: &mut Stream, ctx: &Ctx, req: &Req, ip: Option<IpAddr>, conn: u64) ->
     }
     if let Some(f) = tail.strip_prefix("/app/") {
         let f = if f.is_empty() { "index.html" } else { f };
-        let Some((ctype, body)) = webui::get(f) else { return http::error(s, 404, req.head) };
-        return http::send(s, 200, ctype, body, req.head, &[("Content-Security-Policy", webui::CSP.to_string())]);
+        let Some(a) = webui::get(f) else { return http::error(s, 404, req.head) };
+        // se revalida en cada carga (barato: 304 sin cuerpo) en vez de bajar otra vez el .wasm entero
+        // COEP (con el COOP que llevan todas las respuestas) aísla la página: sólo así el navegador deja
+        // usar memoria compartida, que necesita la variante con hilos (también en sus Workers)
+        let mut h = vec![
+            ("Cache-Control", "private, no-cache".to_string()),
+            ("ETag", a.etag.to_string()),
+            ("Vary", "Accept-Encoding".to_string()),
+            ("Cross-Origin-Embedder-Policy", "require-corp".to_string()),
+        ];
+        if req.inm.as_deref().is_some_and(|v| v.split(',').any(|t| t.trim() == a.etag)) {
+            http::write_head(s, 304, &h)?;
+            return s.flush();
+        }
+        let body = if req.gzip && !a.gz.is_empty() {
+            h.push(("Content-Encoding", "gzip".to_string()));
+            a.gz
+        } else {
+            a.body
+        };
+        h.push(("Content-Security-Policy", webui::CSP.to_string()));
+        return http::send(s, 200, a.ctype, body, req.head, &h);
     }
     let Some((comps, slash)) = jail::split_url(tail) else {
         return http::error(s, 404, req.head);

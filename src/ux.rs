@@ -167,7 +167,7 @@ pub(super) fn localize(s: &str) -> (String, Option<String>) {
 
 /// Mensaje de «sólo lectura»: el de SFTP sólo si la ubicación es de un servidor SFTP.
 pub(super) fn ro_text(sftp: bool) -> &'static str {
-    if sftp { t("Los servidores SFTP son de sólo lectura") } else { t("Esta ubicación es de sólo lectura") }
+    if sftp { t("Esto no se puede hacer en un servidor SFTP") } else { t("Esta ubicación es de sólo lectura") }
 }
 
 // ---------------------------------------------------------------------------
@@ -423,7 +423,7 @@ pub(super) struct ShareDlg {
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 struct ShareRun {
     child: std::process::Child,
-    lines: Arc<std::sync::Mutex<Vec<String>>>,
+    lines: Arc<crate::vfs::sync::Mutex<Vec<String>>>,
     /// el servidor terminó (estado de salida)
     ended: Option<String>,
 }
@@ -497,7 +497,7 @@ impl ShareDlg {
             cmd.creation_flags(0x0800_0000);
         }
         let mut child = cmd.spawn()?;
-        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let lines = Arc::new(crate::vfs::sync::Mutex::new(Vec::new()));
         let outs: [Option<Box<dyn Read + Send>>; 2] = [child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>)];
         for r in outs.into_iter().flatten() {
             let (l, c) = (lines.clone(), ctx.clone());
@@ -835,7 +835,7 @@ impl App {
             self.ux.link_wait.clear();
             self.ux.links_dir = self.cwd.clone();
         }
-        let p = self.cwd.join(&*e.name);
+        let p = e.path_in(&self.cwd);
         if let Some(&b) = self.ux.links.get(&p) {
             return Some(b);
         }
@@ -1103,13 +1103,13 @@ impl App {
             }
         }
         if !keep.is_empty() {
-            self.start_op(Op::Copy { srcs: keep, dst: dst.clone(), mv, policy: Policy::Rename }, OpMeta::Copy { mv, replay: false });
+            self.start_op(Op::Copy { srcs: keep, dst: dst.clone(), mv, policy: Policy::Rename }, OpMeta::Copy { mv, replay: false, batch: 0 });
         }
         if !repl.is_empty() {
             self.start_op(Op::Copy { srcs: repl, dst: dst.clone(), mv, policy: Policy::Replace }, OpMeta::Replace { mv, names: rnames });
         }
         if !merge.is_empty() {
-            self.start_op(Op::Copy { srcs: merge, dst, mv, policy: Policy::Merge }, OpMeta::Copy { mv, replay: false });
+            self.start_op(Op::Copy { srcs: merge, dst, mv, policy: Policy::Merge }, OpMeta::Copy { mv, replay: false, batch: 0 });
         }
     }
 
@@ -1400,7 +1400,7 @@ mod tests {
             assert_eq!(s, format!("a.txt: {}", t("No tienes permiso para hacerlo")));
             assert!(d.is_some());
         }
-        assert_eq!(ro_text(true), t("Los servidores SFTP son de sólo lectura"));
+        assert_eq!(ro_text(true), t("Esto no se puede hacer en un servidor SFTP"));
         assert_eq!(ro_text(false), t("Esta ubicación es de sólo lectura"));
     }
 

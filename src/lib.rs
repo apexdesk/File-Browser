@@ -2,6 +2,9 @@
 pub mod app;
 pub mod archive;
 pub mod audio;
+pub mod dsstore;
+#[cfg(target_arch = "wasm32")]
+pub mod webmedia;
 pub mod index;
 pub mod commands;
 pub mod contentsearch;
@@ -496,8 +499,22 @@ pub fn android_open(path: &std::path::Path) -> Result<(), String> {
         let apk = mime == "application/vnd.android.package-archive";
         let mut uri = uri;
         let mut action_name = "android.intent.action.VIEW";
-        // si la consulta falla (excepción), se sigue con file://
-        let media = (|| -> jni::errors::Result<Option<JObject>> {
+        // si la consulta falla (excepción), se sigue con file://. Un archivo que MediaStore aún no
+        // conoce (recién creado, en una carpeta sin indexar) se manda indexar y se vuelve a buscar.
+        let mut query = |scan: bool| -> jni::errors::Result<Option<JObject>> {
+            let r = (|| -> jni::errors::Result<Option<JObject>> {
+            if scan {
+                let string_cls = env.find_class("java/lang/String")?;
+                let arr = env.new_object_array(1, &string_cls, &jp)?;
+                let null = JObject::null();
+                env.call_static_method(
+                    "android/media/MediaScannerConnection",
+                    "scanFile",
+                    "(Landroid/content/Context;[Ljava/lang/String;[Ljava/lang/String;Landroid/media/MediaScannerConnection$OnScanCompletedListener;)V",
+                    &[JValue::Object(act), JValue::Object(&arr), JValue::Object(&null), JValue::Object(&null)],
+                )?;
+                return Ok(None);
+            }
             let resolver = env
                 .call_method(act, "getContentResolver", "()Landroid/content/ContentResolver;", &[])?
                 .l()?;
@@ -541,7 +558,23 @@ pub fn android_open(path: &std::path::Path) -> Result<(), String> {
                 env.call_method(&cur, "close", "()V", &[])?;
             }
             Ok(found)
-        })();
+            })();
+            if r.is_err() {
+                jni_clear(env);
+            }
+            r
+        };
+        let mut media = query(false);
+        if matches!(media, Ok(None)) && query(true).is_ok() {
+            // el escaneo es asíncrono: se espera un poco (como mucho 1,5 s) a que aparezca
+            for _ in 0..15 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                media = query(false);
+                if !matches!(media, Ok(None)) {
+                    break;
+                }
+            }
+        }
         match media {
             Ok(Some(u)) => {
                 uri = u;
@@ -549,8 +582,7 @@ pub fn android_open(path: &std::path::Path) -> Result<(), String> {
                     action_name = "android.intent.action.INSTALL_PACKAGE";
                 }
             }
-            Ok(None) => {}
-            Err(_) => jni_clear(env),
+            Ok(None) | Err(_) => {}
         }
         let action = env.new_string(action_name)?;
         let intent = env.new_object("android/content/Intent", "(Ljava/lang/String;)V", &[JValue::Object(&action)])?;
@@ -599,6 +631,15 @@ pub async fn start(canvas: web_sys::HtmlCanvasElement, writable: bool) -> Result
     vfs::net::set_writable(writable);
     let cfg = config::Config::load();
     eframe::WebRunner::new()
-        .start(canvas, eframe::WebOptions::default(), Box::new(move |cc| Ok(Box::new(app::App::new(cc, cfg)))))
+        .start(
+            canvas,
+            eframe::WebOptions::default(),
+            Box::new(move |cc| {
+                // los hilos piden repintar a través de la página
+                #[cfg(web_mt)]
+                vfs::install_ticker(cc.egui_ctx.clone());
+                Ok(Box::new(app::App::new(cc, cfg)))
+            }),
+        )
         .await
 }

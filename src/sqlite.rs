@@ -1,13 +1,15 @@
 //! Lector mínimo de bases SQLite (sólo lectura): lista las tablas y las primeras filas de cada una.
-//! No ejecuta SQL; recorre directamente los árboles B de las tablas con clave de fila.
+//! No ejecuta SQL; recorre directamente los árboles B de las tablas (con clave de fila y `WITHOUT
+//! ROWID`), lee lo que aún está en el diario `-wal` y muestra el contenido de las tablas FTS.
 #[allow(unused_imports)]
 use crate::vfs::{KindV as _, PathV as _};
 use crate::table::Table;
 use crate::vfs::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use crate::i18n::{t, tf};
 
-const MAX_ROWS: usize = 300;
+const MAX_ROWS: usize = 5000;
 const MAX_TABLES: usize = 400;
 const MAX_COLS: usize = 120;
 /// Lectura total de una base (todas las tablas): celdas que se repiten o cadenas de
@@ -31,6 +33,85 @@ struct Db {
     visits_all: u32,
     /// bytes de registros guardados en el recorrido actual
     kept: usize,
+    /// diario WAL: el archivo y dónde está la versión más reciente (confirmada) de cada página
+    wal: Option<(File, std::collections::HashMap<u64, u64>)>,
+    /// filas que el recorrido salta antes de guardar ninguna (páginas siguientes de una tabla): sólo se
+    /// cuentan, sin leer su contenido
+    skip: usize,
+    /// páginas que puede visitar un recorrido (más al ir a una página lejana)
+    visit_cap: u32,
+}
+
+/// Suma de comprobación de SQLite para el WAL (palabras de 32 bits en el orden del diario).
+fn wal_sum(data: &[u8], big: bool, s: (u32, u32)) -> (u32, u32) {
+    let (mut s0, mut s1) = s;
+    for c in data.chunks_exact(8) {
+        let w = |b: &[u8]| if big { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) };
+        s0 = s0.wrapping_add(w(&c[..4])).wrapping_add(s1);
+        s1 = s1.wrapping_add(w(&c[4..])).wrapping_add(s0);
+    }
+    (s0, s1)
+}
+
+/// Lee el diario `-wal` de la base: las páginas de las transacciones confirmadas (la última versión
+/// de cada una) y cuántas páginas tiene la base tras la última. Sin él, una base en modo WAL
+/// abierta por otro programa ocultaría los cambios recientes.
+fn read_wal(path: &Path, page: usize) -> Option<(File, std::collections::HashMap<u64, u64>, u64)> {
+    let mut wp = path.as_os_str().to_owned();
+    wp.push("-wal");
+    let wp = std::path::PathBuf::from(wp);
+    let mut f = crate::thumbs::open_regular(&wp)?;
+    let len = f.metadata().ok()?.len();
+    let mut h = [0u8; 32];
+    f.read_exact(&mut h).ok()?;
+    let magic = u32::from_be_bytes([h[0], h[1], h[2], h[3]]);
+    if magic & !1 != 0x377f0682 {
+        return None;
+    }
+    let big = magic & 1 == 1;
+    if u32::from_be_bytes([h[8], h[9], h[10], h[11]]) as usize != page {
+        return None;
+    }
+    let salt = h[16..20].to_vec();
+    let salt2 = h[20..24].to_vec();
+    let mut sum = wal_sum(&h[..24], big, (0, 0));
+    if sum != (u32::from_be_bytes([h[24], h[25], h[26], h[27]]), u32::from_be_bytes([h[28], h[29], h[30], h[31]])) {
+        return None;
+    }
+    let mut map = std::collections::HashMap::new();
+    let mut pending: Vec<(u64, u64)> = Vec::new();
+    let mut db_pages = 0u64;
+    let frame = 24 + page as u64;
+    let mut at = 32u64;
+    let mut buf = vec![0u8; page];
+    // un diario enorme no se recorre entero (es raro: se vuelca a la base cada ~1000 páginas)
+    let mut left = 200_000u32;
+    while at + frame <= len && left > 0 {
+        left -= 1;
+        let mut fh = [0u8; 24];
+        if f.seek(SeekFrom::Start(at)).is_err() || f.read_exact(&mut fh).is_err() || f.read_exact(&mut buf).is_err() {
+            break;
+        }
+        // marcos de otra generación del diario (sal distinta) o rotos: ahí termina
+        if fh[8..12] != salt[..] || fh[12..16] != salt2[..] {
+            break;
+        }
+        sum = wal_sum(&fh[..8], big, sum);
+        sum = wal_sum(&buf, big, sum);
+        if sum != (u32::from_be_bytes([fh[16], fh[17], fh[18], fh[19]]), u32::from_be_bytes([fh[20], fh[21], fh[22], fh[23]])) {
+            break;
+        }
+        let pno = u32::from_be_bytes([fh[0], fh[1], fh[2], fh[3]]) as u64;
+        let commit = u32::from_be_bytes([fh[4], fh[5], fh[6], fh[7]]) as u64;
+        pending.push((pno, at + 24));
+        if commit > 0 {
+            // transacción confirmada: sus páginas valen
+            map.extend(pending.drain(..));
+            db_pages = commit;
+        }
+        at += frame;
+    }
+    (!map.is_empty()).then_some((f, map, db_pages))
 }
 
 #[derive(Clone)]
@@ -98,7 +179,21 @@ impl Db {
             return None;
         }
         let len = f.metadata().ok()?.len();
-        Some(Db { f, visits: 0, page, usable, pages: len / page as u64, enc: u32::from_be_bytes([h[56], h[57], h[58], h[59]]), read: 0, visits_all: 0, kept: 0 })
+        let mut pages = len / page as u64;
+        let enc = u32::from_be_bytes([h[56], h[57], h[58], h[59]]);
+        let wal = read_wal(path, page).map(|(wf, map, n)| {
+            pages = n.max(1);
+            (wf, map)
+        });
+        let mut db = Db { f, visits: 0, page, usable, pages, enc, read: 0, visits_all: 0, kept: 0, wal, skip: 0, visit_cap: 20_000 };
+        // la cabecera (página 1) puede estar más al día en el diario
+        if db.wal.as_ref().is_some_and(|w| w.1.contains_key(&1)) {
+            if let Some(p1) = db.page(1) {
+                db.enc = u32::from_be_bytes([p1[56], p1[57], p1[58], p1[59]]);
+            }
+            db.read = 0;
+        }
+        Some(db)
     }
 
     /// ¿Se ha agotado el presupuesto de lectura?
@@ -112,16 +207,29 @@ impl Db {
         }
         // presupuesto de lectura agotado: se deja de leer (lo ya leído se muestra)
         self.read = self.read.checked_add(self.page as u64).filter(|r| *r <= MAX_READ_BYTES)?;
-        self.f.seek(SeekFrom::Start((n - 1).checked_mul(self.page as u64)?)).ok()?;
         let mut v = vec![0u8; self.page];
+        // la versión del diario WAL, si la hay, es la vigente
+        if let Some((wf, map)) = &mut self.wal {
+            if let Some(&off) = map.get(&n) {
+                wf.seek(SeekFrom::Start(off)).ok()?;
+                wf.read_exact(&mut v).ok()?;
+                return Some(v);
+            }
+        }
+        self.f.seek(SeekFrom::Start((n - 1).checked_mul(self.page as u64)?)).ok()?;
         self.f.read_exact(&mut v).ok()?;
         Some(v)
     }
 
     /// Carga útil completa de una celda (siguiendo las páginas de desbordamiento).
     fn payload(&mut self, page: &[u8], at: usize, total: usize) -> Option<Vec<u8>> {
+        self.payload_k(page, at, total, false)
+    }
+
+    /// Como `payload`; en un árbol de índice (`index`) cabe menos en la propia página.
+    fn payload_k(&mut self, page: &[u8], at: usize, total: usize, index: bool) -> Option<Vec<u8>> {
         let u = self.usable;
-        let x = u - 35;
+        let x = if index { ((u - 12) * 64 / 255) - 23 } else { u - 35 };
         if total <= x {
             return page.get(at..at + total).map(|s| s.to_vec());
         }
@@ -199,7 +307,7 @@ impl Db {
         // un archivo con páginas que se apuntan entre sí no puede hacernos dar vueltas sin fin
         self.visits += 1;
         self.visits_all = self.visits_all.saturating_add(1);
-        if depth > 12 || out.len() >= limit || self.visits > 20_000 || self.visits_all > MAX_VISITS || self.kept >= MAX_KEEP_BYTES {
+        if depth > 12 || out.len() >= limit || self.visits > self.visit_cap || self.visits_all > MAX_VISITS || self.kept >= MAX_KEEP_BYTES {
             return Some(());
         }
         let page = match self.page(root) {
@@ -215,6 +323,10 @@ impl Db {
                 for i in 0..n {
                     if out.len() >= limit || self.kept >= MAX_KEEP_BYTES {
                         break;
+                    }
+                    if self.skip > 0 {
+                        self.skip -= 1;
+                        continue;
                     }
                     let cp = u16::from_be_bytes([*page.get(hdr + 8 + 2 * i)?, *page.get(hdr + 9 + 2 * i)?]) as usize;
                     let (size, a) = varint(page.get(cp..)?)?;
@@ -251,6 +363,101 @@ impl Db {
         }
         Some(())
     }
+}
+
+impl Db {
+    /// Recorre un árbol B de índice (las tablas `WITHOUT ROWID` se guardan así) en orden.
+    fn walk_index(&mut self, root: u64, limit: usize, out: &mut Vec<(i64, Vec<Val>)>, depth: u32) -> Option<()> {
+        if depth == 0 {
+            self.visits = 0;
+            self.kept = 0;
+        }
+        self.visits += 1;
+        self.visits_all = self.visits_all.saturating_add(1);
+        if depth > 12 || out.len() >= limit || self.visits > self.visit_cap || self.visits_all > MAX_VISITS || self.kept >= MAX_KEEP_BYTES {
+            return Some(());
+        }
+        let page = match self.page(root) {
+            Some(p) => p,
+            None if self.spent() => return Some(()),
+            None => return None,
+        };
+        let kind = *page.first()?;
+        let n = u16::from_be_bytes([*page.get(3)?, *page.get(4)?]) as usize;
+        let interior = kind == 0x02;
+        if kind != 0x02 && kind != 0x0a {
+            return Some(());
+        }
+        let head = if interior { 12 } else { 8 };
+        for i in 0..n {
+            if out.len() >= limit || self.kept >= MAX_KEEP_BYTES {
+                return Some(());
+            }
+            let cp = u16::from_be_bytes([*page.get(head + 2 * i)?, *page.get(head + 1 + 2 * i)?]) as usize;
+            let mut at = cp;
+            if interior {
+                // primero lo que va antes de esta entrada; la entrada misma, después
+                let child = be(page.get(cp..cp + 4)?);
+                self.walk_index(child, limit, out, depth + 1)?;
+                at += 4;
+            }
+            if self.skip > 0 {
+                self.skip -= 1;
+                continue;
+            }
+            let (size, a) = varint(page.get(at..)?)?;
+            if size > 1 << 20 {
+                continue;
+            }
+            let Some(data) = self.payload_k(&page, at + a, size as usize, true) else {
+                if self.spent() {
+                    return Some(());
+                }
+                return None;
+            };
+            if out.len() < limit {
+                if let Some(vals) = self.record(&data) {
+                    self.kept += data.len();
+                    out.push((0, vals));
+                }
+            }
+        }
+        if interior {
+            let right = be(page.get(8..12)?);
+            self.walk_index(right, limit, out, depth + 1)?;
+        }
+        Some(())
+    }
+}
+
+/// Columnas de la clave primaria de una tabla `WITHOUT ROWID` (por su posición en `cols`).
+fn pk_columns(sql: &str, cols: &[String]) -> Vec<usize> {
+    let up = sql.to_uppercase();
+    let idx = |name: &str| cols.iter().position(|c| c.eq_ignore_ascii_case(name.trim().trim_matches(['"', '`', '[', ']'])));
+    // PRIMARY KEY (a, b) como restricción de la tabla
+    let mut from = 0;
+    while let Some(k) = up[from..].find("PRIMARY KEY") {
+        let at = from + k + "PRIMARY KEY".len();
+        let rest = sql[at..].trim_start();
+        if let Some(r) = rest.strip_prefix('(') {
+            if let Some(end) = r.find(')') {
+                return r[..end].split(',').filter_map(|c| idx(c.split_whitespace().next().unwrap_or(""))).collect();
+            }
+        }
+        from = at;
+    }
+    // o como propiedad de una columna
+    let body = sql.find('(').map(|o| &sql[o + 1..]).unwrap_or("");
+    for seg in body.split(',') {
+        let u = seg.to_uppercase();
+        if u.contains("PRIMARY KEY") && !u.trim_start().starts_with("PRIMARY") && !u.trim_start().starts_with("CONSTRAINT") {
+            let name = seg.trim().split_whitespace().next().unwrap_or("");
+            if let Some(i) = idx(name) {
+                return vec![i];
+            }
+        }
+    }
+    Vec::new()
 }
 
 /// Columnas de un `CREATE TABLE` y la posición de la clave de fila (INTEGER PRIMARY KEY).
@@ -295,6 +502,9 @@ fn columns(sql: &str) -> (Vec<String>, Option<usize>) {
     (cols, rowid)
 }
 
+/// Filas que se leen de una vez (una «página» de la tabla).
+pub const PAGE_ROWS: usize = MAX_ROWS;
+
 /// Tablas de la base: (nombre, contenido de las primeras filas).
 pub fn read(path: &Path) -> Result<Vec<(String, Table)>, String> {
     let fail = || crate::i18n::t("No se pudo mostrar el documento").to_string();
@@ -306,48 +516,92 @@ pub fn read(path: &Path) -> Result<Vec<(String, Table)>, String> {
         if out.len() >= MAX_TABLES {
             break;
         }
-        let (Some(Val::Text(ty)), Some(Val::Text(name)), Some(Val::Int(root))) = (v.first(), v.get(1), v.get(3)) else { continue };
-        if ty != "table" || name.starts_with("sqlite_") || *root <= 0 {
-            continue;
+        if let Some(t) = load_table(&mut db, &v, 0) {
+            out.push(t);
         }
-        let sql = match v.get(4) {
-            Some(Val::Text(s)) => s.clone(),
-            _ => String::new(),
-        };
-        if sql.to_uppercase().contains("WITHOUT ROWID") || sql.to_uppercase().starts_with("CREATE VIRTUAL") {
-            out.push((name.clone(), Table { head: vec![crate::i18n::t("Sin vista previa disponible").into()], ..Default::default() }));
-            continue;
-        }
-        let (mut cols, rowid_col) = columns(&sql);
-        let mut rows = Vec::new();
-        db.walk(*root as u64, MAX_ROWS + 1, &mut rows, 0);
-        let truncated = rows.len() > MAX_ROWS || db.kept >= MAX_KEEP_BYTES;
-        rows.truncate(MAX_ROWS);
-        let width = rows.iter().map(|r| r.1.len()).max().unwrap_or(0).max(cols.len()).min(MAX_COLS);
-        while cols.len() < width {
-            cols.push(format!("c{}", cols.len() + 1));
-        }
-        cols.truncate(width);
-        let body = rows
-            .into_iter()
-            .map(|(id, mut vals)| {
-                if let Some(c) = rowid_col {
-                    if matches!(vals.get(c), Some(Val::Null)) {
-                        vals[c] = Val::Int(id);
-                    }
-                }
-                vals.truncate(width);
-                let mut row: Vec<String> = vals.iter().map(|v| v.show()).collect();
-                row.resize(width, String::new());
-                row
-            })
-            .collect();
-        out.push((name.clone(), Table { head: cols, rows: body, truncated }));
     }
     if out.is_empty() {
         return Err(crate::i18n::t("Sin datos").into());
     }
     Ok(out)
+}
+
+/// Las filas de la tabla `name` desde la `offset` (la página siguiente o anterior de una tabla grande).
+pub fn read_page(path: &Path, name: &str, offset: usize) -> Result<Table, String> {
+    let fail = || crate::i18n::t("No se pudo mostrar el documento").to_string();
+    let mut db = Db::open(path).ok_or_else(fail)?;
+    let mut master = Vec::new();
+    db.walk(1, 5000, &mut master, 0).ok_or_else(fail)?;
+    let v = master.into_iter().map(|(_, v)| v).find(|v| matches!(v.get(1), Some(Val::Text(n)) if n == name)).ok_or_else(fail)?;
+    // saltar muchas filas visita muchas páginas (sólo sus punteros, sin leer las filas)
+    db.visit_cap = MAX_VISITS;
+    db.visits_all = 0;
+    load_table(&mut db, &v, offset).map(|(_, t)| t).ok_or_else(fail)
+}
+
+/// Una tabla del catálogo (fila de `sqlite_master`), desde la fila `offset`.
+fn load_table(db: &mut Db, v: &[Val], offset: usize) -> Option<(String, Table)> {
+    let (Some(Val::Text(ty)), Some(Val::Text(name))) = (v.first(), v.get(1)) else { return None };
+    let sql_up = match v.get(4) {
+        Some(Val::Text(s)) => s.to_uppercase(),
+        _ => String::new(),
+    };
+    // tabla virtual (raíz 0): FTS guarda el texto en «<nombre>_content», que se muestra con sus
+    // columnas; las demás (R-Tree…) se dicen tal cual
+    if ty == "table" && sql_up.starts_with("CREATE VIRTUAL") {
+        let fts = sql_up.contains("USING FTS");
+        let note = if fts { tf("Tabla de búsqueda de texto: su contenido está en «{}»", &[&format!("{name}_content")]) } else { t("Tabla virtual: sin vista previa").to_string() };
+        return Some((name.clone(), Table { head: vec![note], ..Default::default() }));
+    }
+    let Some(Val::Int(root)) = v.get(3) else { return None };
+    if ty != "table" || name.starts_with("sqlite_") || *root <= 0 {
+        return None;
+    }
+    let sql = match v.get(4) {
+        Some(Val::Text(s)) => s.clone(),
+        _ => String::new(),
+    };
+    let up = sql.to_uppercase();
+    let without_rowid = up.contains("WITHOUT ROWID");
+    let (mut cols, rowid_col) = columns(&sql);
+    let mut rows = Vec::new();
+    db.skip = offset;
+    if without_rowid {
+        db.walk_index(*root as u64, MAX_ROWS + 1, &mut rows, 0);
+        // el registro guarda primero la clave primaria y luego el resto, en su orden
+        let pk = pk_columns(&sql, &cols);
+        if !pk.is_empty() {
+            let mut order = pk.clone();
+            order.extend((0..cols.len()).filter(|c| !pk.contains(c)));
+            cols = order.iter().map(|&c| cols[c].clone()).collect();
+        }
+    } else {
+        db.walk(*root as u64, MAX_ROWS + 1, &mut rows, 0);
+    }
+    db.skip = 0;
+    let rowid_col = if without_rowid { None } else { rowid_col };
+    let truncated = rows.len() > MAX_ROWS || db.kept >= MAX_KEEP_BYTES;
+    rows.truncate(MAX_ROWS);
+    let width = rows.iter().map(|r| r.1.len()).max().unwrap_or(0).max(cols.len()).min(MAX_COLS);
+    while cols.len() < width {
+        cols.push(format!("c{}", cols.len() + 1));
+    }
+    cols.truncate(width);
+    let body = rows
+        .into_iter()
+        .map(|(id, mut vals)| {
+            if let Some(c) = rowid_col {
+                if matches!(vals.get(c), Some(Val::Null)) {
+                    vals[c] = Val::Int(id);
+                }
+            }
+            vals.truncate(width);
+            let mut row: Vec<String> = vals.iter().map(|v| v.show()).collect();
+            row.resize(width, String::new());
+            row
+        })
+        .collect();
+    Some((name.clone(), Table { head: cols, rows: body, truncated, offset, paged: true }))
 }
 
 #[cfg(test)]

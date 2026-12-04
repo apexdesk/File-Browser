@@ -8,7 +8,8 @@ use std::ffi::{c_int, c_void, CStr};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use crate::vfs::sync::Mutex;
 use std::time::{Duration};
 use web_time::{Instant};
 
@@ -472,6 +473,8 @@ pub struct Opts {
     pub max_w: usize,
     /// salida en búfer en vez de superficie (respaldo si la superficie no entrega imágenes)
     pub bytes: bool,
+    /// volumen del audio (0..1, bits de un f32), que se puede cambiar en marcha
+    pub volume: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
 }
 
 /// Error que pide repetir con `Opts::bytes`.
@@ -672,10 +675,11 @@ pub fn run(path: &Path, start_us: i64, o: &Opts, alive: &dyn Fn() -> bool, on_fr
                         } else {
                             bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect()
                         };
+                        let gain = o.volume.as_ref().map(|v| f32::from_bits(v.load(std::sync::atomic::Ordering::Relaxed))).unwrap_or(1.0);
                         if let Ok(mut q) = ring.lock() {
                             for fr in samples.chunks_exact(src_ch).skip(skip_frames) {
                                 for o in 0..a_ch {
-                                    q.push_back(if src_ch == a_ch {
+                                    q.push_back(gain * if src_ch == a_ch {
                                         fr[o]
                                     } else if src_ch == 1 {
                                         fr[0]
@@ -801,7 +805,7 @@ pub fn frame(path: &Path, max: u32) -> Option<crate::thumbs::Decoded> {
         return None;
     }
     let grab = |start_us: i64, bytes: bool| -> Option<crate::thumbs::Decoded> {
-        let o = Opts { audio: false, realtime: false, max_w: max.max(64) as usize, bytes };
+        let o = Opts { audio: false, realtime: false, max_w: max.max(64) as usize, bytes, volume: None };
         let mut got = None;
         let t0 = Instant::now();
         let alive = || t0.elapsed() < Duration::from_secs(20);

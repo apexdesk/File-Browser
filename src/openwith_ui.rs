@@ -71,7 +71,9 @@ pub(super) fn app_matches(a: &extras::App, q: &str) -> bool {
 }
 
 fn icon_key(a: &extras::App) -> &str {
-    a.icon.trim()
+    // en Windows y macOS no hay nombre de icono: se usa el del programa (.exe o .app)
+    let i = a.icon.trim();
+    if i.is_empty() && cfg!(any(windows, target_os = "macos")) { a.id.trim() } else { i }
 }
 
 /// Resultado de mirar en disco lo escrito en «Examinar…»: comprobación y nombres para completar.
@@ -90,7 +92,7 @@ fn browse_split(text: &str) -> (PathBuf, String) {
 /// Lo que hay en disco para el texto escrito, leído en otro hilo (una ruta de red puede tardar
 /// segundos y no debe parar la ventana). `None` mientras se lee; se guarda por texto escrito.
 fn browse_info(ctx: &egui::Context, text: &str) -> Option<BrowseInfo> {
-    type Slot = Arc<std::sync::Mutex<Option<BrowseInfo>>>;
+    type Slot = Arc<crate::vfs::sync::Mutex<Option<BrowseInfo>>>;
     let cid = egui::Id::new("ow-browse-io");
     let cur: Option<(String, Slot)> = ctx.data(|d| d.get_temp(cid));
     if let Some((k, slot)) = &cur {
@@ -98,9 +100,9 @@ fn browse_info(ctx: &egui::Context, text: &str) -> Option<BrowseInfo> {
             return slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
         }
     }
-    let slot: Slot = Arc::new(std::sync::Mutex::new(None));
+    let slot: Slot = Arc::new(crate::vfs::sync::Mutex::new(None));
     ctx.data_mut(|d| d.insert_temp(cid, (text.to_string(), slot.clone())));
-    let (text, ctx) = (text.to_string(), ctx.clone());
+    let (text, ctx) = (text.to_string(), crate::vfs::bg(ctx));
     crate::vfs::thread::spawn(move || {
         let check = check_program(&text);
         let (dir, stem) = browse_split(&text);

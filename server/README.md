@@ -66,7 +66,13 @@ junto al gestor o en el PATH, sobre la carpeta actual y lo muestra en el termina
 ## Interfaz web (el propio gestor en WebAssembly)
 `/s/<token>/app/` abre **la misma aplicación** del gestor compilada a wasm32 y dibujada en un canvas; no es una
 reimplementación. Los archivos se leen del servidor por XHR (capa `src/vfs/`). `server/build-web.sh` la compila y
-deja el resultado en `server/webui/`, y el servidor lo embebe al compilar (sin esos ficheros funciona igual, solo
+deja el resultado en `server/webui/` en dos variantes: `filebrowser_mt`, con hilos de verdad (Web Workers con memoria
+compartida: búsquedas, duplicados, miniaturas, vistas previas, copias y vigilancia de carpetas no congelan la
+página; sus peticiones llevan plazo y bytes binarios), y `filebrowser_web`, sin hilos. El navegador sólo deja usar
+la primera en una página aislada (HTTPS con `--tls`, o `localhost`); para eso el servidor manda
+`Cross-Origin-Opener-Policy` y `Cross-Origin-Embedder-Policy` con la interfaz, y `boot.js` elige la variante
+(`?nothreads` en la dirección fuerza la segunda; `WEB_THREADS=0` al compilar omite la primera, que necesita
+`rustup component add rust-src`), y el servidor lo embebe al compilar (sin esos ficheros funciona igual, solo
 con los listados HTML, que nunca escriben: con `--write` y sin la interfaz web el servidor lo avisa al arrancar).
 Es de **solo lectura** salvo que se arranque con `--write` (tope de subida: `--max-upload` en MiB, publicado en
 `/api/info` para que el cliente avise antes de enviar); cada petición que modifica exige la cabecera `X-FB: 1` y un

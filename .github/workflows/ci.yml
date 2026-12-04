@@ -39,6 +39,74 @@ jobs:
           cargo clippy --release --workspace --all-targets
           cargo clippy --release --manifest-path apex-view/Cargo.toml --all-targets
 
+  # Windows y macOS: mismas pruebas y clippy que en Linux (código con `cfg` propio en cada sistema)
+  test-other:
+    name: Tests (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows, os: windows-latest }
+          - { name: macOS,   os: macos-latest }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: test-${{ matrix.name }}
+      - run: cargo test --release --workspace
+      - run: cargo test --release --manifest-path apex-view/Cargo.toml
+      - run: cargo clippy --release --workspace --all-targets
+
+  # La versión web (wasm32) y el servidor con ese cliente embebido
+  web:
+    name: Web client (wasm32) and server
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: wasm32-unknown-unknown
+          # rust-src: la variante con hilos recompila la biblioteca estándar con +atomics
+          components: clippy, rust-src
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: web
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          # misma versión que la biblioteca wasm-bindgen de Cargo.lock
+          tool: wasm-bindgen-cli@0.2.128
+      - run: cargo clippy -p filebrowser --lib --target wasm32-unknown-unknown
+      # la variante con hilos (web_mt), con las mismas opciones que build-web.sh
+      - name: Clippy (web with threads)
+        env:
+          RUSTC_BOOTSTRAP: "1"
+          CARGO_PROFILE_DEV_PANIC: abort
+          RUSTFLAGS: -C target-feature=+atomics,+bulk-memory,+mutable-globals
+        run: cargo clippy -p filebrowser --lib --target wasm32-unknown-unknown -Z build-std=panic_abort,std --target-dir target/web-mt
+      - run: PROFILE=webdev ./server/build-web.sh
+      - run: cargo build --release -p filebrowser-server
+      - name: Smoke test (the server serves the web client, gzipped)
+        run: |
+          mkdir -p share && echo hola > share/a.txt
+          ./target/release/filebrowser-server --port 8790 share > srv.log 2>&1 &
+          for i in $(seq 1 50); do grep -qo 'http://[^ ]*' srv.log && break; sleep 0.2; done
+          url=$(grep -o 'http://[^ ]*' srv.log | head -1)
+          test -n "$url"
+          curl -fsS -o /dev/null -D h.txt -H 'Accept-Encoding: gzip' "${url}app/filebrowser_web_bg.wasm" || { cat srv.log; exit 1; }
+          cat h.txt
+          grep -qi '^content-encoding: gzip' h.txt
+          grep -qi '^etag:' h.txt
+          # la variante con hilos y su Worker, y la página aislada (COOP + COEP) que los permite
+          curl -fsS -o /dev/null "${url}app/filebrowser_mt_bg.wasm"
+          curl -fsS -o /dev/null "${url}app/fb_worker.js"
+          curl -fsS -o /dev/null -D p.txt "${url}app/"
+          grep -qi '^cross-origin-opener-policy: same-origin' p.txt
+          grep -qi '^cross-origin-embedder-policy: require-corp' p.txt
+
   audit:
     name: Dependency audit
     runs-on: ubuntu-22.04
@@ -343,7 +411,7 @@ jobs:
   release:
     name: Publish release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, audit, build, android, flatpak, linux-packages, windows-packages]
+    needs: [test, test-other, web, audit, build, android, flatpak, linux-packages, windows-packages]
     runs-on: ubuntu-22.04
     permissions:
       contents: write

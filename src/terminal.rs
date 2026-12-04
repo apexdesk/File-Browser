@@ -9,7 +9,8 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use crate::vfs::sync::Mutex;
 
 type Child = Arc<Mutex<Box<dyn portable_pty::Child + Send + Sync>>>;
 
@@ -26,6 +27,11 @@ pub struct Terminal {
     child: Child,
     /// selección con el ratón: (fila, columna) de inicio y fin en la pantalla visible
     sel: Option<((u16, u16), (u16, u16))>,
+    /// carpeta e intérprete con que se lanzó (para «Reiniciar» cuando el proceso termina)
+    cwd: std::path::PathBuf,
+    shell: String,
+    /// botón del ratón pulsado que se está informando al programa (modo ratón de xterm)
+    mouse_btn: Option<u8>,
 }
 
 /// Hilo que escribe en el PTY lo que le llega por un canal acotado. Si el canal está lleno (el
@@ -59,6 +65,7 @@ impl Terminal {
         let pair = native_pty_system()
             .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
             .map_err(|e| e.to_string())?;
+        let shell_cfg = shell.to_string();
         let shell = if shell.trim().is_empty() { default_shell() } else { shell.to_string() };
         // en Flatpak el shell (el $SHELL del anfitrión) y sus programas están fuera: se lanza en el anfitrión
         let mut cmd = if crate::systerm::in_flatpak() {
@@ -117,7 +124,7 @@ impl Terminal {
                 }
             });
         }
-        Ok(Terminal { parser, writer, master: pair.master, alive, closed, size: (rows, cols), scroll: 0.0, child, sel: None })
+        Ok(Terminal { parser, writer, master: pair.master, alive, closed, size: (rows, cols), scroll: 0.0, child, sel: None, cwd: cwd.to_path_buf(), shell: shell_cfg, mouse_btn: None })
     }
 
     pub fn alive(&self) -> bool {
@@ -161,6 +168,8 @@ impl Terminal {
                     }
                     out.extend_from_slice(t.as_bytes())
                 }
+                // método de entrada (chino, japonés, coreano…): llega el texto ya compuesto
+                egui::Event::Ime(egui::ImeEvent::Commit(t)) => out.extend_from_slice(t.as_bytes()),
                 egui::Event::Paste(t) => {
                     // con «bracketed paste» el shell no ejecuta lo pegado hasta que el usuario pulse Intro
                     let bp = self.parser.lock().unwrap_or_else(|e| e.into_inner()).screen().bracketed_paste();
@@ -229,7 +238,9 @@ impl Terminal {
                         F11 => Some(b"\x1b[23~".to_vec()),
                         F12 => Some(b"\x1b[24~".to_vec()),
                         _ => {
-                            if modifiers.ctrl && !modifiers.alt {
+                            // Ctrl+Mayús+letra queda para los atajos de la aplicación (pestañas,
+                            // copiar y pegar…): no se manda al programa como un control
+                            if modifiers.ctrl && !modifiers.alt && !modifiers.shift {
                                 let n = key.name();
                                 if n.len() == 1 {
                                     let c = n.as_bytes()[0].to_ascii_uppercase();
@@ -280,7 +291,58 @@ impl Terminal {
             let c = ((p.x - inner.left()) / cw).floor().clamp(0.0, cols.saturating_sub(1) as f32) as u16;
             (r, c)
         };
-        if resp.drag_started() {
+        // el programa ha pedido el ratón (mc, htop, vim…): clics y rueda van a él. Con Mayús se
+        // selecciona texto igualmente, como en xterm
+        let (mmode, menc) = {
+            let pr = self.parser.lock().unwrap_or_else(|e| e.into_inner());
+            (pr.screen().mouse_protocol_mode(), pr.screen().mouse_protocol_encoding())
+        };
+        let mouse_on = mmode != vt100::MouseProtocolMode::None && !ctx.input(|i| i.modifiers.shift) && self.alive();
+        if mouse_on && focused {
+            let mut out = Vec::new();
+            let events = ctx.input(|i| i.events.clone());
+            for e in events {
+                match e {
+                    egui::Event::PointerButton { pos, button, pressed, .. } if inner.contains(pos) || (!pressed && self.mouse_btn.is_some()) => {
+                        let b = match button {
+                            egui::PointerButton::Primary => 0,
+                            egui::PointerButton::Middle => 1,
+                            egui::PointerButton::Secondary => 2,
+                            _ => continue,
+                        };
+                        let (r, c) = cell_at(pos);
+                        if pressed {
+                            self.mouse_btn = Some(b);
+                            out.extend(mouse_seq(menc, b, r, c, false));
+                        } else {
+                            self.mouse_btn = None;
+                            if mmode != vt100::MouseProtocolMode::Press {
+                                out.extend(mouse_seq(menc, b, r, c, true));
+                            }
+                        }
+                    }
+                    egui::Event::PointerMoved(pos) if inner.contains(pos) => {
+                        let (r, c) = cell_at(pos);
+                        match (mmode, self.mouse_btn) {
+                            (vt100::MouseProtocolMode::ButtonMotion | vt100::MouseProtocolMode::AnyMotion, Some(b)) => out.extend(mouse_seq(menc, b + 32, r, c, false)),
+                            (vt100::MouseProtocolMode::AnyMotion, None) => out.extend(mouse_seq(menc, 35, r, c, false)),
+                            _ => {}
+                        }
+                    }
+                    egui::Event::MouseWheel { delta, .. } if delta.y != 0.0 && ui.rect_contains_pointer(rect) => {
+                        if let Some(pos) = ctx.pointer_hover_pos() {
+                            let (r, c) = cell_at(pos);
+                            out.extend(mouse_seq(menc, if delta.y > 0.0 { 64 } else { 65 }, r, c, false));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !out.is_empty() {
+                self.send(&out);
+            }
+            self.sel = None;
+        } else if resp.drag_started() {
             self.sel = resp.interact_pointer_pos().map(|p| (cell_at(p), cell_at(p)));
         } else if resp.dragged() {
             if let (Some(p), Some((a, _))) = (resp.interact_pointer_pos(), self.sel) {
@@ -295,9 +357,13 @@ impl Terminal {
 
         if focused {
             self.feed_events(&ctx);
+            // el método de entrada del sistema (CJK) se activa y su ventana sale junto al cursor
+            let (cr, cc) = self.parser.lock().unwrap_or_else(|e| e.into_inner()).screen().cursor_position();
+            let cur = Rect::from_min_size(pos2(inner.left() + cc as f32 * cw, inner.top() + cr as f32 * ch), vec2(cw, ch));
+            ctx.output_mut(|o| o.ime = Some(egui::output::IMEOutput { rect, cursor_rect: cur, purpose: egui::IMEPurpose::Terminal, should_interrupt_composition: false }));
         }
-        // scroll de historial con la rueda
-        if ui.rect_contains_pointer(rect) {
+        // scroll de historial con la rueda (si el programa no ha pedido el ratón)
+        if ui.rect_contains_pointer(rect) && !mouse_on {
             let dy = ctx.input(|i| i.smooth_scroll_delta.y);
             if dy != 0.0 {
                 self.scroll += dy / ch;
@@ -332,18 +398,25 @@ impl Terminal {
             let y = inner.top() + r as f32 * ch;
             let mut run = String::new();
             let mut run_col = 0u16;
-            let mut run_style: Option<(Color32, bool)> = None;
-            let flush = |p: &egui::Painter, run: &mut String, col: u16, st: Option<(Color32, bool)>| {
-                if run.trim().is_empty() && st.map(|s| !s.1).unwrap_or(true) {
+            let mut run_style: Option<Style> = None;
+            let flush = |p: &egui::Painter, run: &mut String, col: u16, st: Option<Style>| {
+                // un tramo de espacios sólo se dibuja si lleva subrayado
+                if run.trim().is_empty() && st.map(|s| !s.underline).unwrap_or(true) {
                     run.clear();
                     return;
                 }
-                if let Some((c, bold)) = st {
+                if let Some(st) = st {
                     let x = inner.left() + col as f32 * cw;
-                    let f = if bold { FontId::monospace(13.0) } else { FontId::monospace(13.0) };
-                    p.text(pos2(x, y), Align2::LEFT_TOP, run.as_str(), f, c);
-                    if bold {
-                        p.text(pos2(x + 0.6, y), Align2::LEFT_TOP, run.as_str(), FontId::monospace(13.0), c);
+                    let c = if st.dim { st.fg.gamma_multiply(0.6) } else { st.fg };
+                    let mut fmt = egui::TextFormat::simple(FontId::monospace(13.0), c);
+                    fmt.italics = st.italic;
+                    if st.underline {
+                        fmt.underline = Stroke::new(1.0, c);
+                    }
+                    let g = p.layout_job(egui::text::LayoutJob::single_section(run.clone(), fmt.clone()));
+                    p.galley(pos2(x, y), g.clone(), c);
+                    if st.bold {
+                        p.galley(pos2(x + 0.6, y), g, c);
                     }
                 }
                 run.clear();
@@ -365,7 +438,7 @@ impl Terminal {
                         b,
                     );
                 }
-                let style = (f, cell.bold());
+                let style = Style { fg: f, bold: cell.bold(), italic: cell.italic(), underline: cell.underline(), dim: cell.dim() };
                 let txt = if cell.has_contents() { cell.contents() } else { " " };
                 if run_style != Some(style) {
                     flush(&p, &mut run, run_col, run_style);
@@ -397,12 +470,52 @@ impl Terminal {
         drop(pr);
         if !self.alive() {
             p.text(
-                rect.center_bottom() - vec2(0.0, 14.0),
-                Align2::CENTER_CENTER,
-                t("[proceso terminado — cierra y vuelve a abrir el terminal]"),
+                rect.center_bottom() - vec2(70.0, 16.0),
+                Align2::RIGHT_CENTER,
+                t("[proceso terminado]"),
                 FontId::proportional(12.0),
                 pal.subtle,
             );
+            // vuelve a lanzar el intérprete en la misma carpeta, sin cerrar el panel
+            let br = Rect::from_center_size(rect.center_bottom() - vec2(-10.0, 16.0), vec2(120.0, 24.0));
+            let b = ui.put(br, egui::Button::new(t("Reiniciar")));
+            if b.clicked() {
+                match Terminal::spawn(&ctx, &self.cwd.clone(), &self.shell.clone()) {
+                    Ok(n) => *self = n,
+                    Err(e) => eprintln!("File Browser: {e}"),
+                }
+            }
+        }
+    }
+}
+
+/// Aspecto de un tramo de celdas.
+#[derive(Clone, Copy, PartialEq)]
+struct Style {
+    fg: Color32,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    dim: bool,
+}
+
+/// Un evento del ratón como lo espera un programa que lo ha pedido (`\x1b[?1000h` y siguientes).
+fn mouse_seq(enc: vt100::MouseProtocolEncoding, btn: u8, row: u16, col: u16, release: bool) -> Vec<u8> {
+    match enc {
+        vt100::MouseProtocolEncoding::Sgr => format!("\x1b[<{};{};{}{}", btn, col as u32 + 1, row as u32 + 1, if release { 'm' } else { 'M' }).into_bytes(),
+        _ => {
+            let b = if release { 3 } else { btn };
+            let mut v = vec![0x1b, b'[', b'M', 32 + b];
+            for n in [col as u32 + 1, row as u32 + 1] {
+                if enc == vt100::MouseProtocolEncoding::Utf8 {
+                    let mut buf = [0u8; 4];
+                    v.extend_from_slice(char::from_u32(32 + n).unwrap_or(' ').encode_utf8(&mut buf).as_bytes());
+                } else {
+                    // la codificación clásica no pasa de la columna 223
+                    v.push((32 + n).min(255) as u8);
+                }
+            }
+            v
         }
     }
 }

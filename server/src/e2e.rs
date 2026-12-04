@@ -120,6 +120,10 @@ fn build(s: &Srv, method: &str, path: &str, headers: &[(&str, String)], body: &[
     for (k, v) in headers {
         h.push_str(&format!("{k}: {v}\r\n"));
     }
+    // estos clientes leen hasta el cierre: piden que la conexión no siga abierta
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("connection")) {
+        h.push_str("Connection: close\r\n");
+    }
     if method == "PUT" || method == "POST" {
         h.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
@@ -341,6 +345,78 @@ fn escritura_de_extremo_a_extremo() {
     assert!(std::fs::read_dir(s.dir.join("raiz")).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".fbtmp")));
 }
 
+/// Lee una respuesta con `Content-Length` sin esperar al cierre (conexión persistente).
+fn read_framed(t: &mut TcpStream) -> Resp {
+    let mut buf = Vec::new();
+    let mut b = [0u8; 4096];
+    loop {
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let r = parse_resp(&buf);
+            let len: usize = r.header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+            if buf.len() >= end + 4 + len {
+                return parse_resp(&buf[..end + 4 + len]);
+            }
+        }
+        let n = t.read(&mut b).unwrap();
+        assert!(n > 0, "la conexión se cerró antes de tiempo");
+        buf.extend_from_slice(&b[..n]);
+    }
+}
+
+#[test]
+fn conexion_persistente_para_lecturas() {
+    let s = start(Opts::default());
+    let mut t = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
+    t.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let ka = [("Connection", "keep-alive".to_string())];
+    // tres peticiones por la misma conexión
+    for _ in 0..3 {
+        t.write_all(&build(&s, "GET", &format!("/s/{TOK}/raiz/a.txt"), &ka, b"")).unwrap();
+        let r = read_framed(&mut t);
+        assert_eq!((r.code, r.text().as_str()), (200, "hola mundo"));
+        assert!(r.header("connection").is_some_and(|v| v.eq_ignore_ascii_case("keep-alive")));
+    }
+    // un error cierra
+    t.write_all(&build(&s, "GET", &format!("/s/{TOK}/raiz/no-existe"), &ka, b"")).unwrap();
+    let mut out = Vec::new();
+    let _ = t.read_to_end(&mut out);
+    let r = parse_resp(&out);
+    assert_eq!(r.code, 404);
+    assert!(r.header("connection").is_some_and(|v| v.eq_ignore_ascii_case("close")));
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+#[test]
+fn cliente_web_comprimido_y_con_etag() {
+    let s = start(Opts::default());
+    let Some(a) = crate::webui::get("index.html") else { return };
+    let gz = [("Accept-Encoding", "gzip, br".to_string())];
+    let r = get_h(&s, &format!("/s/{TOK}/app/"), &gz);
+    assert_eq!(r.code, 200);
+    let etag = r.header("etag").unwrap();
+    assert_eq!(etag, a.etag);
+    assert!(r.header("cache-control").is_some_and(|v| v.contains("no-cache") && !v.contains("no-store")));
+    // página aislada (COOP + COEP): sin ello el navegador no deja usar la variante con hilos
+    assert_eq!(r.header("cross-origin-opener-policy").as_deref(), Some("same-origin"));
+    assert_eq!(r.header("cross-origin-embedder-policy").as_deref(), Some("require-corp"));
+    assert!(r.header("content-security-policy").is_some_and(|v| v.contains("worker-src 'self'")));
+    if !a.gz.is_empty() {
+        assert_eq!(r.header("content-encoding").as_deref(), Some("gzip"));
+        let mut plain = Vec::new();
+        flate2::read::GzDecoder::new(&r.body[..]).read_to_end(&mut plain).unwrap();
+        assert_eq!(plain, a.body);
+    }
+    // sin gzip aceptado (o con q=0): tal cual
+    let r = get_h(&s, &format!("/s/{TOK}/app/"), &[("Accept-Encoding", "gzip;q=0".to_string())]);
+    assert!(r.header("content-encoding").is_none());
+    assert_eq!(r.body, a.body);
+    // revalidación: 304 sin cuerpo
+    let r = get_h(&s, &format!("/s/{TOK}/app/"), &[("If-None-Match", etag)]);
+    assert_eq!(r.code, 304);
+    assert!(r.body.is_empty());
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
 fn deep(base: &std::path::Path, levels: usize) -> PathBuf {
     let mut p = base.to_path_buf();
     for _ in 0..levels {
@@ -357,9 +433,12 @@ fn arboles_profundos_no_tumban_el_servidor() {
     // manejador) los recorre sin recursión y lo encuentra
     let fondo = deep(&s.dir.join("raiz/h"), 1000);
     std::fs::write(fondo.join(".oculto"), "x").unwrap();
-    assert_eq!(op(&s, "op=mv&p=raiz/h&to=raiz/h2"), 409);
     assert_eq!(op(&s, "op=rmrf&p=raiz/h"), 409);
     assert!(fondo.join(".oculto").exists());
+    // mover no destruye lo oculto: se permite (y el árbol entero va con la carpeta)
+    assert_eq!(op(&s, "op=mv&p=raiz/h&to=raiz/h2"), 200);
+    assert!(deep(&s.dir.join("raiz/h2"), 1000).join(".oculto").exists());
+    assert_eq!(op(&s, "op=rmrf&p=raiz/h2"), 409);
     // 700 niveles sin nada oculto se borran (en la pila holgada de `remove_tree`)
     deep(&s.dir.join("raiz/limpio"), 700);
     assert_eq!(op(&s, "op=rmrf&p=raiz/limpio"), 200);

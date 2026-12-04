@@ -409,6 +409,23 @@ fn bilevel(f: &PdfFile, d: &Dict, dec: &mut super::super::file::Decoded, w: usiz
     Some(true)
 }
 
+/// The DecodeParms of the image's codec filter (the first one the file
+/// layer left undecoded): one dictionary, or the entry at that filter's
+/// place in an array. Empty when there are none.
+#[cfg(feature = "pdf-scans")]
+fn codec_parms(f: &PdfFile, d: &Dict) -> Dict {
+    let decoded = |n: &str| matches!(n, "FlateDecode" | "Fl" | "LZWDecode" | "LZW" | "ASCIIHexDecode" | "AHx" | "ASCII85Decode" | "A85" | "RunLengthDecode" | "RL" | "Crypt");
+    let at = match f.key(d, "Filter") {
+        Obj::Array(a) => a.iter().position(|o| f.resolve(o).name().is_some_and(|n| !decoded(n))).unwrap_or(0),
+        _ => 0,
+    };
+    match f.key(d, "DecodeParms") {
+        Obj::Dict(p) => p,
+        Obj::Array(a) => a.get(at).and_then(|o| f.resolve(o).dict().cloned()).unwrap_or_default(),
+        _ => Dict::default(),
+    }
+}
+
 #[cfg(feature = "pdf-scans")]
 /// Bilevel pixels into packed rows: the bit is 1 for white (black with
 /// BlackIs1), the way the image's samples read.

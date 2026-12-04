@@ -2,7 +2,10 @@
 //!
 //! Los servidores se ven como una carpeta espejo en la caché: cada carpeta remota que se abre se
 //! lista y se refleja con archivos «marcadores» (dispersos, con el tamaño y la fecha reales); el
-//! contenido se descarga cuando hace falta (abrir, copiar, vista previa). Es de sólo lectura.
+//! contenido se descarga cuando hace falta (abrir, copiar, vista previa). Se puede escribir: subir
+//! archivos y carpetas, borrar, renombrar y crear carpetas (cada cambio se hace en el servidor y luego
+//! se vuelve a listar la carpeta). Los archivos abiertos en otro programa siguen siendo copias de
+//! sólo lectura: sus cambios no se subirían.
 #[allow(unused_imports)]
 use crate::vfs::{KindV as _, PathV as _};
 use std::collections::HashMap;
@@ -10,13 +13,19 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use crate::vfs::sync::Mutex;
 
 const T_INIT: u8 = 1;
 const T_VERSION: u8 = 2;
 const T_OPEN: u8 = 3;
 const T_CLOSE: u8 = 4;
 const T_READ: u8 = 5;
+const T_WRITE: u8 = 6;
+const T_REMOVE: u8 = 13;
+const T_MKDIR: u8 = 14;
+const T_RMDIR: u8 = 15;
+const T_RENAME: u8 = 18;
 const T_OPENDIR: u8 = 11;
 const T_READDIR: u8 = 12;
 const T_STAT: u8 = 17;
@@ -362,6 +371,123 @@ impl Client {
 
     fn close(&mut self, h: &[u8]) {
         let _ = self.request(T_CLOSE, |v| put_str(v, h));
+    }
+
+    /// Petición que sólo devuelve un estado: bien si es 0 (SSH_FX_OK).
+    fn simple(&mut self, ty: u8, f: impl FnOnce(&mut Vec<u8>)) -> Result<(), String> {
+        let (rt, b) = self.request(ty, f)?;
+        match rt {
+            T_STATUS if (Rd { b: &b, i: 0 }).u32()? == 0 => Ok(()),
+            T_STATUS => Err(Self::status_err(&b)),
+            _ => Err(crate::i18n::t("respuesta inesperada").into()),
+        }
+    }
+
+    pub fn mkdir(&mut self, path: &[u8]) -> Result<(), String> {
+        self.simple(T_MKDIR, |v| {
+            put_str(v, path);
+            v.extend_from_slice(&0u32.to_be_bytes());
+        })
+    }
+
+    pub fn remove(&mut self, path: &[u8]) -> Result<(), String> {
+        self.simple(T_REMOVE, |v| put_str(v, path))
+    }
+
+    pub fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<(), String> {
+        self.simple(T_RENAME, |v| {
+            put_str(v, from);
+            put_str(v, to);
+        })
+    }
+
+    /// Borra `path` y, si es carpeta, todo lo que contiene (los enlaces se borran, no se siguen).
+    pub fn remove_tree(&mut self, path: &[u8], depth: u32, cancel: &AtomicBool) -> Result<(), String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(crate::i18n::t("Operación cancelada").into());
+        }
+        // lstat no está en v3 con ese nombre en todos los servidores: un enlace se borra con REMOVE
+        if self.remove(path).is_ok() {
+            return Ok(());
+        }
+        if depth > 64 {
+            return Err(crate::i18n::t("demasiado profundo").into());
+        }
+        for e in self.list(path)? {
+            let child = rjoin(path, &e.name);
+            if e.attrs.is_dir() && !e.link {
+                self.remove_tree(&child, depth + 1, cancel)?;
+            } else {
+                self.remove(&child)?;
+            }
+        }
+        self.simple(T_RMDIR, |v| put_str(v, path))
+    }
+
+    /// Sube el archivo `local` a `remote` (lo crea o lo reemplaza) con varias escrituras en vuelo.
+    pub fn upload(&mut self, local: &Path, remote: &[u8], cancel: &AtomicBool, progress: &mut dyn FnMut(u64)) -> Result<(), String> {
+        let mut f = crate::vfs::fs::File::open(local).map_err(|e| e.to_string())?;
+        self.clear_err();
+        let (rt, b) = self.request(T_OPEN, |v| {
+            put_str(v, remote);
+            // SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC
+            v.extend_from_slice(&(0x02u32 | 0x08 | 0x10).to_be_bytes());
+            v.extend_from_slice(&0u32.to_be_bytes());
+        })?;
+        let h = match rt {
+            T_HANDLE => Rd { b: &b, i: 0 }.bytes()?.to_vec(),
+            T_STATUS => return Err(Self::status_err(&b)),
+            _ => return Err(crate::i18n::t("respuesta inesperada").into()),
+        };
+        let res = (|| -> Result<(), String> {
+            let mut pending: std::collections::HashSet<u32> = std::collections::HashSet::new();
+            let mut off = 0u64;
+            let mut eof = false;
+            let mut buf = vec![0u8; CHUNK as usize];
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(crate::i18n::t("Operación cancelada").into());
+                }
+                while !eof && pending.len() < WINDOW {
+                    let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        eof = true;
+                        break;
+                    }
+                    let id = self.id();
+                    let mut body = id.to_be_bytes().to_vec();
+                    put_str(&mut body, &h);
+                    body.extend_from_slice(&off.to_be_bytes());
+                    put_str(&mut body, &buf[..n]);
+                    self.send(T_WRITE, &body).map_err(|e| self.fail(e))?;
+                    pending.insert(id);
+                    off += n as u64;
+                    progress(n as u64);
+                }
+                if pending.is_empty() {
+                    return Ok(());
+                }
+                let (ty, b) = self.recv()?;
+                if b.len() < 4 {
+                    return Err(crate::i18n::t("respuesta no válida del servidor").into());
+                }
+                let id = u32::from_be_bytes(b[..4].try_into().unwrap());
+                if !pending.remove(&id) {
+                    continue;
+                }
+                match ty {
+                    T_STATUS if (Rd { b: &b[4..], i: 0 }).u32()? == 0 => {}
+                    T_STATUS => return Err(Self::status_err(&b[4..])),
+                    _ => return Err(crate::i18n::t("respuesta inesperada").into()),
+                }
+            }
+        })();
+        self.close(&h);
+        if res.is_err() {
+            // a medias no sirve: se quita
+            let _ = self.remove(remote);
+        }
+        res
     }
 
     /// Contenido de una carpeta remota (sin «.» ni «..»); los enlaces se resuelven con `stat`.
@@ -1488,6 +1614,153 @@ pub fn connect(conn: Conn, path: &[u8]) -> Result<PathBuf, String> {
 }
 
 /// Refleja la carpeta remota correspondiente a `dir` (si está en un espejo). Bloquea: usar en hilos.
+/// La sesión y la ruta remota de un elemento del espejo (para escribir en el servidor).
+fn remote_target(p: &Path) -> Result<(Arc<Session>, RPath), String> {
+    let s = session_for(p).ok_or_else(|| crate::i18n::t("Se perdió la conexión con el servidor").to_string())?;
+    // un elemento que aún no se ha listado: su carpeta sí, y su nombre se traduce igual
+    if let Some(r) = s.remote_of(p) {
+        return Ok((s, r));
+    }
+    let parent = p.parent().ok_or_else(|| crate::i18n::t("no existe").to_string())?;
+    let pr = s.remote_of(parent).ok_or_else(|| crate::i18n::t("no existe").to_string())?;
+    let name = p.file_name().ok_or_else(|| crate::i18n::t("no existe").to_string())?;
+    let r = rjoin(&pr, &remote_name(name));
+    Ok((s, r))
+}
+
+/// Crea la carpeta `name` dentro de la carpeta del espejo `parent` (en el servidor) y vuelve a listar.
+pub fn make_dir(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    let (s, pr) = remote_target(parent)?;
+    let rp = rjoin(&pr, &remote_name(OsStr::new(name)));
+    s.with_client(|c| c.mkdir(&rp))?;
+    s.sync(parent)?;
+    Ok(parent.join(name))
+}
+
+/// Crea un archivo vacío `name` en la carpeta del espejo `parent` (falla si ya existe).
+pub fn make_file(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    let (s, pr) = remote_target(parent)?;
+    let rp = rjoin(&pr, &remote_name(OsStr::new(name)));
+    s.with_client(|c| {
+        let (rt, b) = c.request(T_OPEN, |v| {
+            put_str(v, &rp);
+            // SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_EXCL
+            v.extend_from_slice(&(0x02u32 | 0x08 | 0x20).to_be_bytes());
+            v.extend_from_slice(&0u32.to_be_bytes());
+        })?;
+        match rt {
+            T_HANDLE => {
+                let h = Rd { b: &b, i: 0 }.bytes()?.to_vec();
+                c.close(&h);
+                Ok(())
+            }
+            T_STATUS => Err(Client::status_err(&b)),
+            _ => Err(crate::i18n::t("respuesta inesperada").into()),
+        }
+    })?;
+    s.sync(parent)?;
+    Ok(parent.join(name))
+}
+
+/// Renombra en el servidor un elemento del espejo y vuelve a listar su carpeta.
+pub fn rename_remote(p: &Path, new_name: &str) -> Result<PathBuf, String> {
+    let (s, rp) = remote_target(p)?;
+    let parent = p.parent().ok_or_else(|| crate::i18n::t("no existe").to_string())?;
+    let (_, pr) = remote_target(parent)?;
+    let to = rjoin(&pr, &remote_name(OsStr::new(new_name)));
+    s.with_client(|c| {
+        // un nombre que ya existe: el servidor (v3) falla en vez de reemplazar
+        if c.stat(&to).is_ok() {
+            return Err(crate::i18n::t("ya existe").to_string());
+        }
+        c.rename(&rp, &to)
+    })?;
+    s.sync(parent)?;
+    Ok(parent.join(new_name))
+}
+
+/// Borra del servidor elementos del espejo (las carpetas con su contenido). Devuelve los errores.
+pub fn delete_remote(paths: &[PathBuf], cancel: &AtomicBool, done: &std::sync::atomic::AtomicU64) -> Vec<String> {
+    let mut errs = Vec::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        let r = remote_target(p).and_then(|(s, rp)| s.with_slot(&s.xfer, Some(cancel), |c| c.remove_tree(&rp, 0, cancel)));
+        if let Err(e) = r {
+            errs.push(format!("{}: {e}", p.display()));
+        }
+        done.fetch_add(1, Ordering::Relaxed);
+        if let Some(d) = p.parent()
+            && !dirs.iter().any(|x| x == d)
+        {
+            dirs.push(d.to_path_buf());
+        }
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+    }
+    for d in dirs {
+        let _ = sync_dir(&d);
+    }
+    errs
+}
+
+/// Sube archivos y carpetas locales a la carpeta del espejo `dst` (en el servidor). Con `replace` se
+/// sobrescribe lo que tenga el mismo nombre; si no, se salta con un error. `done` suma bytes.
+pub fn upload_into(srcs: &[PathBuf], dst: &Path, replace: bool, cancel: &AtomicBool, done: &std::sync::atomic::AtomicU64, label: &Mutex<String>) -> Vec<String> {
+    #[allow(clippy::too_many_arguments)]
+    fn walk(c: &mut Client, local: &Path, remote: &[u8], replace: bool, cancel: &AtomicBool, done: &std::sync::atomic::AtomicU64, label: &Mutex<String>, errs: &mut Vec<String>, depth: u32) {
+        if cancel.load(Ordering::Relaxed) || depth > 64 {
+            return;
+        }
+        let Ok(md) = crate::vfs::fs::symlink_metadata(local) else { return };
+        if md.file_type().is_symlink() {
+            errs.push(format!("{}: {}", local.display(), crate::i18n::t("los enlaces no se suben")));
+            return;
+        }
+        if md.is_dir() {
+            if c.stat(remote).is_err()
+                && let Err(e) = c.mkdir(remote)
+            {
+                errs.push(format!("{}: {e}", local.display()));
+                return;
+            }
+            let Ok(rd) = crate::vfs::fs::read_dir(local) else { return };
+            for e in rd.flatten() {
+                let r = rjoin(remote, &remote_name(&e.file_name()));
+                walk(c, &e.path(), &r, replace, cancel, done, label, errs, depth + 1);
+            }
+            return;
+        }
+        if !replace && c.stat(remote).is_ok() {
+            errs.push(format!("{}: {}", local.display(), crate::i18n::t("ya existe")));
+            return;
+        }
+        *label.lock().unwrap_or_else(|e| e.into_inner()) = local.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if let Err(e) = c.upload(local, remote, cancel, &mut |n| {
+            done.fetch_add(n, Ordering::Relaxed);
+        }) {
+            errs.push(format!("{}: {e}", local.display()));
+        }
+    }
+    let mut errs = Vec::new();
+    let (s, dr) = match remote_target(dst) {
+        Ok(x) => x,
+        Err(e) => return vec![e],
+    };
+    let r = s.with_slot(&s.xfer, Some(cancel), |c| {
+        for src in srcs {
+            let Some(n) = src.file_name() else { continue };
+            walk(c, src, &rjoin(&dr, &remote_name(n)), replace, cancel, done, label, &mut errs, 0);
+        }
+        Ok(())
+    });
+    if let Err(e) = r {
+        errs.push(e);
+    }
+    let _ = s.sync(dst);
+    errs
+}
+
 pub fn sync_dir(dir: &Path) -> Result<(), String> {
     match session_for(dir) {
         Some(s) => s.sync(dir),

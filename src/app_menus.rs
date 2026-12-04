@@ -345,6 +345,10 @@ impl App {
                     if ui.add_enabled(custom, egui::Button::new(t("Restablecer")).small()).clicked() {
                         reset = Some(info.cmd);
                     }
+                    // el alias fijo que acompaña al atajo de serie (deja de valer si se cambia)
+                    if let Some(a) = commands::alias_in(info.cmd, &self.cfg.keys) {
+                        ui.label(egui::RichText::new(tf("también {}", &[&commands::display(a)])).size(12.0).color(pal.subtle));
+                    }
                 };
                 if wide {
                     egui::Grid::new("keys").num_columns(2).spacing([18.0, 6.0]).show(ui, |ui| {
@@ -476,6 +480,22 @@ impl App {
                     ui.checkbox(&mut self.h1.welcome_index, t("Búsqueda instantánea: indexa los nombres de tus archivos en este equipo"));
                     ui.add(egui::Label::new(egui::RichText::new(t("El índice sólo guarda nombres y rutas, no sale de este equipo y se puede apagar en Opciones.")).color(pal.subtle).size(12.0)).wrap());
                 }
+                // los atajos que más se usan, con los que tiene ahora cada comando
+                theme::section(ui, &pal, t("Atajos útiles"));
+                egui::Grid::new("welcome_keys").num_columns(2).spacing([14.0, 4.0]).show(ui, |ui| {
+                    for cmd in [Cmd::Palette, Cmd::Preview, Cmd::ToggleSplit, Cmd::Terminal, Cmd::Search] {
+                        if !commands::available(cmd) {
+                            continue;
+                        }
+                        let sc = self.shortcut_text(cmd);
+                        if sc.is_empty() {
+                            continue;
+                        }
+                        ui.label(egui::RichText::new(sc).monospace().color(pal.text));
+                        ui.label(egui::RichText::new(t(commands::info(cmd).label)).color(pal.subtle));
+                        ui.end_row();
+                    }
+                });
             },
             |ui| theme::DialogButtons::new(t("Omitir"), t("Empezar")).show(ui, &pal),
         );
@@ -501,6 +521,10 @@ impl App {
             _ => !open,
         };
         if done {
+            // sin índice: que se sepa dónde activarlo después
+            if !crate::vfs::WEB && !self.cfg.index_enabled {
+                self.say(t("La búsqueda instantánea se puede activar en Opciones").into(), false);
+            }
             self.cfg.first_run = false;
             self.save_cfg();
             return false;
@@ -650,7 +674,7 @@ impl App {
                 self.dlg = Dlg::Keys;
             }
             "trash_ask" => {
-                let mut v: Vec<PathBuf> = self.order.iter().take(3).filter_map(|&i| self.entries.get(i as usize)).map(|e| self.cwd.join(&*e.name)).collect();
+                let mut v: Vec<PathBuf> = self.order.iter().take(3).filter_map(|&i| self.entries.get(i as usize)).map(|e| e.path_in(&self.cwd)).collect();
                 if v.is_empty() {
                     v.push(self.cwd.join("ejemplo.txt"));
                 }

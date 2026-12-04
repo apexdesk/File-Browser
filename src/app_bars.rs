@@ -341,7 +341,7 @@ impl App {
             self.dlg = Dlg::NewFile(t("Nuevo archivo.txt").into());
             ui.close();
         }
-        if self.clipboard.is_some() && menu_row(ui, &pal, t("Pegar"), false, None) {
+        if (self.clipboard.is_some() || self.sys_clip) && menu_row(ui, &pal, t("Pegar"), false, None) {
             self.do_paste();
             ui.close();
         }

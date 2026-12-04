@@ -42,6 +42,10 @@ struct CffInfo {
     builtin: Vec<Option<u32>>,
 }
 
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub struct Glyphs {
     prog: Arc<Program>,
     /// The program is the system's (the font is not embedded).
@@ -64,8 +68,10 @@ pub struct Glyphs {
     base: Option<&'static [u16; 256]>,
     has_encoding: bool,
     cid_to_gid: Option<Vec<u16>>,
-    cache: RefCell<HashMap<u32, Option<Arc<BezPath>>>>,
-    advances: RefCell<HashMap<u32, Option<f64>>>,
+    // Mutex, not RefCell: a document may be drawn by one thread and read for
+    // its text by another, in turns (uncontended, it costs next to nothing)
+    cache: std::sync::Mutex<HashMap<u32, Option<Arc<BezPath>>>>,
+    advances: std::sync::Mutex<HashMap<u32, Option<f64>>>,
 }
 
 impl Glyphs {
@@ -99,8 +105,8 @@ impl Glyphs {
             base: None,
             has_encoding: false,
             cid_to_gid: None,
-            cache: RefCell::new(HashMap::new()),
-            advances: RefCell::new(HashMap::new()),
+            cache: std::sync::Mutex::new(HashMap::new()),
+            advances: std::sync::Mutex::new(HashMap::new()),
         };
         if let Some(df) = &desc_font
             && let Obj::Stream(sd, raw) = f.key(df, "CIDToGIDMap")
@@ -240,11 +246,11 @@ impl Glyphs {
     /// program has it.
     pub fn outline(&self, code: u32, cid: u32, text: &[char]) -> Option<Arc<BezPath>> {
         let key = if self.composite { cid } else { code };
-        if let Some(p) = self.cache.borrow().get(&key) {
+        if let Some(p) = lock(&self.cache).get(&key) {
             return p.clone();
         }
         let p = self.draw(code, cid, text).map(Arc::new);
-        let mut c = self.cache.borrow_mut();
+        let mut c = lock(&self.cache);
         if c.len() < 20_000 {
             c.insert(key, p.clone());
         }
@@ -255,11 +261,11 @@ impl Glyphs {
     /// which are narrowed or widened to the widths the PDF gives).
     pub fn advance(&self, code: u32, cid: u32, text: &[char]) -> Option<f64> {
         let key = if self.composite { cid } else { code };
-        if let Some(a) = self.advances.borrow().get(&key) {
+        if let Some(a) = lock(&self.advances).get(&key) {
             return *a;
         }
         let a = self.measure(code, cid, text);
-        let mut c = self.advances.borrow_mut();
+        let mut c = lock(&self.advances);
         if c.len() < 20_000 {
             c.insert(key, a);
         }

@@ -6,7 +6,8 @@ use crate::vfs::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use crate::vfs::sync::Mutex;
 
 // ---------------------------------------------------------------------------
 // Abrir con…
@@ -511,6 +512,8 @@ mod mac_trash {
         recs.sort_by(|a, b| b.0.cmp(&a.0));
         let mut used = vec![false; recs.len()];
         let home = dirs::home_dir().unwrap_or_default();
+        // lo que se tiró desde el Finder: su origen está en el .DS_Store de la Papelera
+        let finder = fs::read(dir.join(".DS_Store")).map(|d| crate::dsstore::put_backs(&d)).unwrap_or_default();
         let mut out = Vec::new();
         let mut ents: Vec<_> = rd.flatten().collect();
         ents.sort_by_key(|e| std::cmp::Reverse(e.metadata().map(|m| m.ctime()).unwrap_or(0)));
@@ -521,16 +524,19 @@ mod mac_trash {
             }
             let base = base_name(&name);
             let hit = recs.iter().enumerate().position(|(i, r)| !used[i] && (r.1 == name || r.1 == base));
-            let parent = match hit {
-                Some(i) => {
+            let pb = finder.get(&name);
+            let (parent, shown) = match (hit, pb.and_then(|p| p.folder.as_ref())) {
+                (Some(i), _) => {
                     used[i] = true;
-                    recs[i].2.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| home.join("Desktop"))
+                    (recs[i].2.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| home.join("Desktop")), base)
                 }
-                None => home.join("Desktop"),
+                // ptbL es relativa a la raíz del volumen (en el disco de arranque, «/»)
+                (None, Some(folder)) => (Path::new("/").join(folder.trim_start_matches('/')), pb.and_then(|p| p.name.clone()).unwrap_or(base)),
+                (None, None) => (home.join("Desktop"), name),
             };
             let md = e.metadata().ok();
             out.push(TrashRow {
-                name: if hit.is_some() { base } else { name },
+                name: shown,
                 parent,
                 time: md.as_ref().map(|m| m.ctime()).unwrap_or(0),
                 size: md.as_ref().filter(|m| m.v_is_file()).map(|m| m.len()).unwrap_or(0),
@@ -690,10 +696,25 @@ fn restore_renamed(it: &trash::TrashItem) -> Result<(), String> {
     Ok(())
 }
 
-/// Windows: la papelera del sistema sólo restaura a la ruta original; si está ocupada, se avisa.
+/// Windows: la Papelera guarda cada elemento como «$R…» (el contenido) y «$I…» (ruta y fecha) en
+/// `X:\$Recycle.Bin\<SID>\`; el `id` del elemento es la ruta del «$R…». Si la ruta original está
+/// ocupada, el contenido se mueve junto a ella con un nombre libre («x (2)») y se borra su «$I…»,
+/// como haría el Explorador al restaurar con otro nombre.
 #[cfg(windows)]
 fn restore_renamed(it: &trash::TrashItem) -> Result<(), String> {
-    Err(crate::i18n::tf("{}: ya existe", &[&it.original_path().display()]))
+    let busy = || crate::i18n::tf("{}: ya existe", &[&it.original_path().display()]);
+    let data = Path::new(&it.id);
+    let Some(name) = data.file_name().map(|n| n.to_string_lossy().into_owned()) else { return Err(busy()) };
+    let Some(rest) = name.strip_prefix("$R") else { return Err(busy()) };
+    if fs::symlink_metadata(data).is_err() {
+        return Err(busy());
+    }
+    let info = data.with_file_name(format!("$I{rest}"));
+    let _ = fs::create_dir_all(&it.original_parent);
+    let dst = crate::fsys::unique_path_os(&it.original_parent, &it.name);
+    fs::rename(data, &dst).map_err(|e| format!("{}: {e}", it.name.to_string_lossy()))?;
+    let _ = fs::remove_file(info);
+    Ok(())
 }
 #[cfg(target_os = "macos")]
 pub fn trash_restore(rows: &[TrashRow]) -> Result<(), String> {
@@ -755,10 +776,11 @@ fn hex(b: &[u8]) -> String {
 }
 
 pub fn spawn_hash(path: PathBuf, ctx: egui::Context) -> Arc<HashJob> {
+    let ctx = crate::vfs::bg(&ctx);
     use md5::Digest as _;
     let job = Arc::new(HashJob::default());
     let j = job.clone();
-    crate::vfs::thread::spawn(move || {
+    crate::vfs::spawn_bg(move || {
         let res = (|| -> Result<[String; 3], String> {
             crate::sftp::ensure_local_with(&path, &j.cancel, &mut |_| {})?;
             let mut f = File::open(&path).map_err(|e| e.to_string())?;
@@ -805,7 +827,7 @@ pub struct DupJob {
 /// son duplicados (borrar uno no libera nada).
 type FileId = (u64, u64);
 
-fn walk(dir: &Path, out: &mut HashMap<u64, Vec<PathBuf>>, seen: &mut std::collections::HashSet<FileId>, j: &DupJob, ctx: &egui::Context) {
+fn walk(dir: &Path, out: &mut HashMap<u64, Vec<PathBuf>>, seen: &mut std::collections::HashSet<FileId>, j: &DupJob, ctx: &crate::vfs::Ctx) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         if j.cancel.load(Ordering::Relaxed) {
@@ -879,9 +901,10 @@ fn quick_hash(p: &Path, full: bool) -> Option<[u8; 32]> {
 }
 
 pub fn spawn_dups(root: PathBuf, ctx: egui::Context) -> Arc<DupJob> {
+    let ctx = crate::vfs::bg(&ctx);
     let job = Arc::new(DupJob::default());
     let j = job.clone();
-    crate::vfs::thread::spawn(move || {
+    crate::vfs::spawn_bg(move || {
         let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
         walk(&root, &mut by_size, &mut Default::default(), &j, &ctx);
         #[cfg(windows)]

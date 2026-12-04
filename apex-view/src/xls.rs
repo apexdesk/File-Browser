@@ -67,6 +67,10 @@ impl Doc {
         self.sheets.len()
     }
 
+    pub fn clipped(&mut self, n: usize) -> bool {
+        self.page(n).is_ok_and(|p| p.clipped)
+    }
+
     fn page(&mut self, n: usize) -> Result<&Page, Error> {
         let &pos = self.sheets.get(n).ok_or(Error::NoSuchPage)?;
         if !self.pages.iter().any(|(i, _)| *i == n) {
@@ -490,6 +494,10 @@ fn read_sheet(stream: &[u8], pos: usize, strings: &[String], biff5: bool, cp: u1
             sh.cells.push(Cell { row: u32::from(row), col: u32::from(col), xf: xf as usize, val });
             true
         } else {
+            // a cell with a value past what is shown
+            if val.is_some() && (u32::from(row) >= MAX_ROWS || u32::from(col) >= MAX_COLS) {
+                sh.clipped = true;
+            }
             false
         }
     };

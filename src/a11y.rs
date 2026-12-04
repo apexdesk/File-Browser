@@ -117,7 +117,20 @@ impl App {
         let side = (self.live_side as usize).min(1);
         self.a11y.files_ids[side] = Some(resp.id);
         let split = self.other.is_some();
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, t("Lista de archivos")));
+        // con un lector de pantalla: el nombre del área lleva el elemento del cursor y su posición, y el
+        // nodo de ese elemento es su «descendiente activo»; al mover el cursor con las flechas el foco
+        // no sale del área, pero el lector anuncia el archivo nuevo
+        let ak = ak_on(ui.ctx(), resp.id);
+        let cur = if ak { self.cursor.and_then(|c| Some((self.pos_of(c)?, self.entries.get(c as usize)?))) } else { None };
+        let label = match &cur {
+            Some((pos, e)) => format!("{}: {}, {}/{}", t("Lista de archivos"), entry_label(e, false), pos + 1, self.order.len()),
+            None => t("Lista de archivos").to_string(),
+        };
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, label.clone()));
+        if let Some((pos, _)) = cur {
+            let eid = egui::Id::new(("fb_entry", self.live_side, pos));
+            ui.ctx().accesskit_node_builder(resp.id, |b| b.set_active_descendant(eid.accesskit_id()));
+        }
         if resp.has_focus() {
             ui.memory_mut(|m| {
                 m.set_focus_lock_filter(resp.id, egui::EventFilter { tab: split, horizontal_arrows: true, vertical_arrows: true, escape: false })
@@ -145,7 +158,7 @@ impl App {
             return;
         }
         let r = ui.interact(rect, egui::Id::new(("fb_entry", self.live_side, pos)), Sense::hover());
-        let broken = e.flags & fsys::F_LINK != 0 && self.ux.links.get(&self.cwd.join(&*e.name)) == Some(&true);
+        let broken = e.flags & fsys::F_LINK != 0 && self.ux.links.get(&e.path_in(&self.cwd)) == Some(&true);
         r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, sel, entry_label(e, broken)));
     }
 }
@@ -193,11 +206,11 @@ mod tests {
 
     #[test]
     fn etiqueta_de_un_elemento() {
-        let f = fsys::Entry { name: "docs/informe.pdf".into(), size: 2048, mtime: 0, kind: fsys::Kind::Doc, flags: 0 };
+        let f = fsys::Entry { name: "docs/informe.pdf".into(), raw: None, size: 2048, mtime: 0, kind: fsys::Kind::Doc, flags: 0 };
         let s = entry_label(&f, false);
         assert!(s.starts_with("informe.pdf, "), "{s}");
         assert!(s.contains(&fsys::human_size(2048)), "{s}");
-        let d = fsys::Entry { name: "fotos".into(), size: 0, mtime: 0, kind: fsys::Kind::Folder, flags: fsys::F_DIR };
+        let d = fsys::Entry { name: "fotos".into(), raw: None, size: 0, mtime: 0, kind: fsys::Kind::Folder, flags: fsys::F_DIR };
         assert_eq!(entry_label(&d, false), format!("fotos, {}", fsys::Kind::Folder.label()));
         assert!(entry_label(&f, true).contains(t("Enlace roto")));
     }

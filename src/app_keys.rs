@@ -13,6 +13,12 @@ impl App {
         if spec.is_empty() { None } else { commands::parse(spec) }
     }
 
+    /// ¿Vale el alias fijo de `cmd`? Sólo mientras el usuario no haya cambiado ni quitado su atajo.
+    pub(super) fn alias_on(&self, cmd: Cmd) -> bool {
+        let id = commands::info(cmd).id;
+        !self.cfg.keys.iter().any(|(k, _)| k == id)
+    }
+
     /// Texto en pantalla del atajo vigente (traducido y con las convenciones de la plataforma).
     pub(super) fn shortcut_text(&self, cmd: Cmd) -> String {
         commands::shortcut_text_in(cmd, &self.cfg.keys)
@@ -124,6 +130,7 @@ impl App {
             C::MoveOther => self.to_other_pane(true),
             C::GridView => self.set_view(1),
             C::ListView => self.set_view(0),
+            C::ColumnView => self.set_view(2),
             C::Theme => self.set_dark(!self.cfg.dark),
             C::Search => self.open_search(),
             C::Filter => self.filter_focus = true,
@@ -141,7 +148,7 @@ impl App {
         let q = ps.query.trim().to_lowercase();
         let mut items: Vec<(i32, &'static commands::Info)> = commands::ALL
             .iter()
-            .filter(|i| commands::available(i.cmd))
+            .filter(|i| commands::in_palette(i.cmd))
             .filter_map(|i| commands::fuzzy(&q, t(i.label)).map(|s| (s, i)))
             .collect();
         items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| t(a.1.label).cmp(t(b.1.label))));
@@ -269,23 +276,11 @@ impl App {
         if self.a11y.bs_hold && !ctx.input(|i| i.key_down(Key::Backspace)) {
             self.a11y.bs_hold = false;
         }
-        if let Some(cmd) = self.rebinding {
-            let ev = ctx.input(|i| {
-                i.events.iter().find_map(|e| match e {
-                    egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
-                    _ => None,
-                })
-            });
-            if let Some((key, m)) = ev {
-                ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_))));
-                self.rebinding = None;
-                if key != Key::Escape {
-                    self.set_binding(cmd, Some(commands::format(m, key)));
-                }
-            }
-            return;
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F12) || i.consume_key(Modifiers::COMMAND, Key::Backtick)) {
+        // (la reasignación de atajos la atiende su diálogo, que es modal: aquí no se llega)
+        // el terminal se abre y se cierra con su atajo también con el foco dentro de él
+        let term_key = self.binding(Cmd::Terminal).is_some_and(|(m, key)| ctx.input_mut(|i| consume_exact(i, m, key)))
+            || (commands::available(Cmd::Terminal) && self.alias_on(Cmd::Terminal) && ctx.input_mut(|i| consume_exact(i, Modifiers::COMMAND, Key::Backtick)));
+        if term_key && commands::available(Cmd::Terminal) {
             self.toggle_terminal();
             return;
         }
@@ -384,6 +379,9 @@ impl App {
                 return;
             }
         }
+        // un atajo que se ha ejecutado no escribe además su letra en el filtro (Alt+tecla, en algunos
+        // teclados, llega también como texto)
+        let mut ran_cmd = false;
         // con el puntero sobre la vista previa lateral, sus teclas (desplazar, buscar) son de ella
         for (cmd, m, key) in bound {
             if matches!(cmd, Cmd::SwitchPane | Cmd::CopyOther | Cmd::MoveOther | Cmd::OtherPane) && self.other.is_none() {
@@ -403,6 +401,7 @@ impl App {
             }
             if k(m, key) {
                 self.run_cmd(cmd);
+                ran_cmd = true;
                 if tab {
                     // egui ya ha leído el Tab para mover el foco: se anula
                     ctx.memory_mut(|mem| mem.move_focus(egui::FocusDirection::None));
@@ -416,14 +415,14 @@ impl App {
             self.toggle_preview();
             return;
         }
-        // alias fijos
-        if k(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) {
+        // alias fijos (sólo si el comando conserva su atajo de serie)
+        if self.alias_on(Cmd::Redo) && k(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) {
             self.redo();
         }
-        if k(Modifiers::COMMAND, Key::R) {
+        if self.alias_on(Cmd::Refresh) && k(Modifiers::COMMAND, Key::R) {
             self.refresh();
         }
-        if k(Modifiers::ALT, Key::ArrowUp) {
+        if self.alias_on(Cmd::Up) && k(Modifiers::ALT, Key::ArrowUp) {
             self.go_up();
         }
         let cols = self.cols.max(1) as isize;
@@ -485,7 +484,10 @@ impl App {
         }
         // Escribir en la lista filtra la carpeta con esas letras
         let printable: String = text.chars().filter(|c| !c.is_control()).collect();
+        let alt_text = ctx.input(|i| i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.command) && !cfg!(target_os = "macos");
         let ok = !printable.is_empty()
+            && !ran_cmd
+            && !alt_text
             && self.palette.is_none()
             && self.rebinding.is_none()
             && printable.trim().len() == printable.len();

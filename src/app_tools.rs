@@ -146,7 +146,7 @@ impl App {
             return;
         }
         let dst = self.cwd.clone();
-        self.start_op(Op::Copy { srcs, dst, mv: false, policy: Policy::Rename }, OpMeta::Copy { mv: false, replay: false });
+        self.start_op(Op::Copy { srcs, dst, mv: false, policy: Policy::Rename }, OpMeta::Copy { mv: false, replay: false, batch: 0 });
     }
 
     /// Abre el diálogo de compresión con ZIP, el nombre habitual y el nivel normal.
@@ -339,7 +339,17 @@ impl App {
             t("Selección múltiple").into()
         };
         let stats = tools::spawn_stats(paths.clone(), self.ctx.clone());
+        let acl = Arc::new(crate::vfs::sync::Mutex::new(None));
+        if single && cfg!(windows) && !crate::sftp::is_remote(&paths[0]) {
+            let (slot, p, ctx) = (acl.clone(), paths[0].clone(), crate::vfs::bg(&self.ctx));
+            crate::vfs::thread::spawn(move || {
+                let txt = crate::tools::read_acl(&p);
+                *crate::thumbs::lock(&slot) = txt;
+                ctx.request_repaint();
+            });
+        }
         self.dlg = Dlg::Props(PropsDlg {
+            acl,
             job: None,
             title,
             location,
@@ -379,7 +389,7 @@ impl App {
         d.ok = false;
         // copia local de un servidor SFTP: cambiarla no cambia el servidor
         if d.paths.iter().any(|p| crate::sftp::is_remote(p)) {
-            d.err = t("Los servidores SFTP son de sólo lectura").to_string();
+            d.err = t("Esto no se puede hacer en un servidor SFTP").to_string();
             return;
         }
         let perm = (d.perm != d.perm_orig).then_some(d.perm);
@@ -600,7 +610,7 @@ impl App {
     /// Restaura (`restore`) o elimina definitivamente `rows` (todas si `None`) en segundo plano.
     pub(super) fn trash_run(&mut self, restore: bool, rows: Option<Vec<extras::TrashRow>>) {
         let (tx, rx) = std::sync::mpsc::channel();
-        let ctx = self.ctx.clone();
+        let ctx = crate::vfs::bg(&self.ctx);
         // un trabajo anterior sin terminar: este espera a que acabe y reenvía sus resultados (en cola)
         let prev = self.trash_job.take();
         crate::vfs::thread::spawn(move || {

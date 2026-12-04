@@ -9,12 +9,20 @@ pub fn available() -> bool {
     FILES.iter().any(|f| f.0 == "index.html") && FILES.iter().any(|f| f.0.ends_with(".wasm"))
 }
 
-pub fn get(name: &str) -> Option<(&'static str, &'static [u8])> {
-    FILES.iter().find(|f| f.0 == name).map(|f| (f.1, f.2))
+/// Un archivo del cliente: tipo, contenido, el mismo en gzip (vacío si no compensa) y su ETag.
+pub struct Asset {
+    pub ctype: &'static str,
+    pub body: &'static [u8],
+    pub gz: &'static [u8],
+    pub etag: &'static str,
 }
 
-/// CSP del cliente: scripts y wasm solo del propio origen.
-pub const CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+pub fn get(name: &str) -> Option<Asset> {
+    FILES.iter().find(|f| f.0 == name).map(|f| Asset { ctype: f.1, body: f.2, gz: f.3, etag: f.4 })
+}
+
+/// CSP del cliente: scripts, wasm y Workers (los hilos de la variante `filebrowser_mt`) solo del propio origen.
+pub const CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 pub fn json_str(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);

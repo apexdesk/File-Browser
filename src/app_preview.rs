@@ -8,7 +8,7 @@ impl App {
 
     pub(super) fn open_preview_at(&mut self, i: u32) {
         let Some(e) = self.entries.get(i as usize) else { return };
-        let path = self.cwd.join(&*e.name);
+        let path = e.path_in(&self.cwd);
         let pos = self.pos_of(i).map(|p| p + 1).unwrap_or(0);
         let label = tf("{} de {}", &[&pos, &self.order.len()]);
         let key = self.thumb_key(e);
@@ -43,7 +43,7 @@ impl App {
             });
             first
         });
-        let cur = target.and_then(|i| self.entries.get(i as usize)).map(|e| (self.cwd.join(&*e.name), e.mtime, e.size));
+        let cur = target.and_then(|i| self.entries.get(i as usize)).map(|e| (e.path_in(&self.cwd), e.mtime, e.size));
         // también se rehace si el archivo cambió en el disco (fecha o tamaño)
         let same = match (&self.side, &cur) {
             (Some(p), Some((c, m, z))) => &p.path == c && p.mtime == *m && p.size == *z,
@@ -54,7 +54,7 @@ impl App {
             self.side = None;
             if let (Some(i), Some(_)) = (target, &cur) {
                 let e = &self.entries[i as usize];
-                let path = self.cwd.join(&*e.name);
+                let path = e.path_in(&self.cwd);
                 let pos = self.pos_of(i).map(|p| p + 1).unwrap_or(0);
                 let label = tf("{} de {}", &[&pos, &self.order.len()]);
                 let key = self.thumb_key(e);

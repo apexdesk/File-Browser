@@ -60,7 +60,7 @@ impl App {
             return;
         }
         let Some(e) = self.entries.get(i as usize) else { return };
-        let p = self.cwd.join(&*e.name);
+        let p = e.path_in(&self.cwd);
         if e.is_dir() && cfg!(target_os = "macos") && p.extension().map(|x| x == "app").unwrap_or(false) {
             fsys::open_external(&p);
         } else if e.is_dir() {
@@ -93,14 +93,28 @@ impl App {
             return;
         }
         // Portapapeles de archivos del sistema si hay herramienta (wl-copy/xclip); si no, texto con rutas.
-        self.clip_sys = tools::clip_set_files(&v, cut);
-        if !self.clip_sys {
-            let text = v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
-            self.ctx.copy_text(text);
-        }
+        // Puede lanzar osascript o reintentar OpenClipboard: va en un hilo y se anota al volver.
+        self.clip_sys = false;
         self.say(crate::i18n::tn("{} {} elemento|{} {} elementos", v.len(), &[&(if cut { t("Cortado:") } else { t("Copiado:") }), &v.len()]), false);
-        self.clipboard = Some((v, cut));
+        self.clipboard = Some((v.clone(), cut));
         self.clip_hidden = false;
+        self.spawn_io(
+            {
+                let v = v.clone();
+                move || tools::clip_set_files(&v, cut)
+            },
+            move |a, ok| {
+                // entretanto se ha copiado otra cosa: esto ya no manda
+                if a.clipboard.as_ref() != Some(&(v.clone(), cut)) {
+                    return;
+                }
+                a.clip_sys = ok;
+                if !ok {
+                    let text = v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
+                    a.ctx.copy_text(text);
+                }
+            },
+        );
     }
 
     pub(super) fn do_paste(&mut self) {
@@ -181,7 +195,8 @@ impl App {
             self.ux_rename_again(idx, &old_full, new);
             return;
         }
-        let from = self.cwd.join(&old_full);
+        // con el nombre real, que puede no ser UTF-8 (`old_full` es sólo su versión legible)
+        let from = self.entries.get(idx as usize).map(|e| e.path_in(&self.cwd)).unwrap_or_else(|| self.cwd.join(&old_full));
         let to = from.with_file_name(&new);
         let case_only = new.to_lowercase() == old.to_lowercase();
         let sel = format!("{}{}", &old_full[..old_full.len() - old.len()], new);
@@ -193,6 +208,10 @@ impl App {
                     // `rename` sobrescribe el destino en silencio: no se pisa un elemento que ya existe
                     // en un sistema que distingue mayúsculas, «foo» y «Foo» pueden ser archivos distintos
                     // (FAT/exFAT/SMB en Linux: «Foo.txt» encuentra el propio «foo.txt»; se mira el inodo)
+                    if crate::sftp::is_remote(&f) {
+                        let n = t2.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+                        return crate::sftp::rename_remote(&f, &n).map(|_| ()).map_err(std::io::Error::other);
+                    }
                     let same_file = case_only && fsys::case_alias(&f, &t2);
                     if same_file {
                         return fsys::rename_case(&f, &t2);
@@ -227,6 +246,10 @@ impl App {
         self.spawn_io(
             move || {
                 let p = fsys::unique_path(&cwd, &name);
+                if crate::sftp::is_remote(&cwd) {
+                    let n = p.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or(name);
+                    return crate::sftp::make_dir(&cwd, &n).map_err(std::io::Error::other);
+                }
                 crate::vfs::fs::create_dir(&p).map(|_| p)
             },
             |a, r| match r {
@@ -244,13 +267,24 @@ impl App {
         );
     }
 
-    /// Los servidores SFTP se reflejan en una carpeta de caché de sólo lectura: nada se escribe ahí.
+    /// ¿Es `p` de sólo lectura para la aplicación (Recientes, búsqueda, papelera, SFTP, dentro de un
+    /// comprimido)? Sin avisar: para deshabilitar las acciones que crean o cambian algo.
+    pub(super) fn is_ro(&self, p: &Path) -> bool {
+        virt_mode(p).is_some() || self.arch_of(p).is_some() || !matches!(self.vmode, VMode::Dir | VMode::Deep)
+    }
+
+    /// ¿Se puede escribir aquí? Avisa si no: Recientes, búsquedas y comprimidos son de sólo lectura. En un
+    /// servidor SFTP se crea, renombra, sube y borra; lo demás (`sftp_too`, p. ej. renombrar en lote) no.
     pub(super) fn remote_ro(&mut self, p: &Path) -> bool {
+        self.remote_ro_with(p, false)
+    }
+
+    pub(super) fn remote_ro_with(&mut self, p: &Path, sftp_too: bool) -> bool {
         if virt_mode(p).is_some() {
             self.say(t("Esta ubicación es de sólo lectura").into(), true);
             true
-        } else if crate::sftp::is_remote(p) {
-            self.say(t("Los servidores SFTP son de sólo lectura").into(), true);
+        } else if sftp_too && crate::sftp::is_remote(p) {
+            self.say(t("Esto no se puede hacer en un servidor SFTP").into(), true);
             true
         } else if self.arch_of(p).is_some() {
             self.say(t("Esta ubicación es de sólo lectura").into(), true);
@@ -265,9 +299,11 @@ impl App {
         let inarch = |p: &Path| self.arch_of(p).is_some();
         let touches = match &op {
             Op::Copy { srcs, dst, mv, .. } => {
-                virt_mode(dst).is_some() || crate::sftp::is_remote(dst) || inarch(dst) || (*mv && (remote(srcs) || srcs.iter().any(|p| inarch(p))))
+                // subir a un servidor SFTP sí; copiar de un servidor a otro (o dentro de uno), no
+                virt_mode(dst).is_some() || (crate::sftp::is_remote(dst) && remote(srcs)) || inarch(dst) || (*mv && (remote(srcs) || srcs.iter().any(|p| inarch(p))))
             }
-            Op::Trash(v) | Op::Delete(v) => remote(v) || v.iter().any(|p| inarch(p)),
+            // en un servidor se borra todo lo elegido allí, o nada
+            Op::Trash(v) | Op::Delete(v) => (remote(v) && !v.iter().all(|p| crate::sftp::is_remote(p))) || v.iter().any(|p| inarch(p)),
             Op::Compress { srcs, out, .. } => crate::sftp::is_remote(out) || remote(srcs) || inarch(out) || virt_mode(out).is_some(),
             Op::Unzip { src, dst, .. } => crate::sftp::is_remote(dst) || crate::sftp::is_remote(src) || inarch(dst) || virt_mode(dst).is_some(),
             Op::Fetch(_) => false,
@@ -319,13 +355,19 @@ impl App {
             },
             move |a, (srcs, dst, info)| {
                 if info.is_empty() {
-                    a.start_op(Op::Copy { srcs, dst, mv, policy: Policy::Rename }, OpMeta::Copy { mv, replay: false });
+                    a.start_op(Op::Copy { srcs, dst, mv, policy: Policy::Rename }, OpMeta::Copy { mv, replay: false, batch: 0 });
                 } else {
                     let names = info.iter().map(|c| c.name.clone()).collect();
                     a.conflict = Some(ConflictDlg { srcs, dst, mv, names, ux: ux::ConflictUx { info, ..Default::default() } });
                 }
             },
         );
+    }
+
+    /// Número de una nueva tanda de tareas de copia que forman una sola entrada de deshacer.
+    fn next_batch(&mut self) -> u32 {
+        self.batch_seq = self.batch_seq.wrapping_add(1).max(1);
+        self.batch_seq
     }
 
     pub(super) fn push_undo(&mut self, u: Undo, clear_redo: bool) {
@@ -339,7 +381,29 @@ impl App {
         self.ux.undo_gen += 1;
     }
 
+    /// Deshacer/rehacer espera a que acabe lo que está en marcha: dos a la vez (o uno durante una
+    /// copia) actuarían sobre las mismas rutas y desordenarían las pilas.
+    fn history_blocked(&mut self) -> bool {
+        let busy = self.busy() || !self.queue.is_empty() || self.hist_jobs > 0;
+        if busy {
+            self.say(t("Espera a que termine la operación en curso").into(), false);
+        }
+        busy
+    }
+
+    /// `spawn_io` para deshacer/rehacer: cuenta en `hist_jobs` hasta que vuelve.
+    fn hist_io<T: Send + 'static>(&mut self, work: impl FnOnce() -> T + Send + 'static, done: impl FnOnce(&mut App, T) + Send + 'static) {
+        self.hist_jobs += 1;
+        self.spawn_io(work, move |a, r| {
+            a.hist_jobs = a.hist_jobs.saturating_sub(1);
+            done(a, r)
+        });
+    }
+
     pub(super) fn undo(&mut self) {
+        if self.history_blocked() {
+            return;
+        }
         self.ux.undo_gen += 1;
         match self.undo_stack.pop() {
             Some(u) => self.apply_history(u, false),
@@ -348,6 +412,9 @@ impl App {
     }
 
     pub(super) fn redo(&mut self) {
+        if self.history_blocked() {
+            return;
+        }
         self.ux.undo_gen += 1;
         match self.redo_stack.pop() {
             Some(u) => self.apply_history(u, true),
@@ -388,8 +455,9 @@ impl App {
                         None => groups.push((parent.to_path_buf(), pol, vec![src.clone()])),
                     }
                 }
+                let batch = self.next_batch();
                 for (dst, policy, srcs) in groups {
-                    self.start_op(Op::Copy { srcs, dst, mv: false, policy }, OpMeta::Copy { mv: false, replay: true });
+                    self.start_op(Op::Copy { srcs, dst, mv: false, policy }, OpMeta::Copy { mv: false, replay: true, batch });
                 }
                 return;
             }
@@ -397,7 +465,7 @@ impl App {
                 // deshacer: lo reemplazado vuelve de la papelera y las copias van a ella (en un hilo)
                 let (p2, r2) = (pairs.clone(), rep.clone());
                 let rep = rep.clone();
-                self.spawn_io(
+                self.hist_io(
                     move || undo_copy_repl(&p2, &r2, |v| extras::restore_paths(v)),
                     move |a, res| match res {
                         Ok((done, trash, err)) => {
@@ -431,8 +499,9 @@ impl App {
                             None => groups.push((parent.to_path_buf(), vec![src.clone()])),
                         }
                     }
+                    let batch = self.next_batch();
                     for (dst, srcs) in groups {
-                        self.start_op(Op::Copy { srcs, dst, mv: false, policy: Policy::Rename }, OpMeta::Copy { mv: false, replay: true });
+                        self.start_op(Op::Copy { srcs, dst, mv: false, policy: Policy::Rename }, OpMeta::Copy { mv: false, replay: true, batch });
                     }
                     return;
                 }
@@ -444,18 +513,16 @@ impl App {
                 self.start_op(Op::Trash(items.clone()), OpMeta::Trash { replay: true });
                 return;
             }
-            Undo::Generated(paths) => {
-                if is_redo {
-                    return;
-                }
-                self.start_op(Op::Trash(paths.clone()), OpMeta::Other);
+            // deshacer: lo generado va a la papelera; rehacer: vuelve de ella (abajo, en un hilo)
+            Undo::Generated(paths) if !is_redo => {
+                self.start_op(Op::Trash(paths.clone()), OpMeta::Replay(u.clone()));
                 return;
             }
             _ => {}
         }
         // renombrar, crear y sacar de la papelera: E/S que puede ser lenta (red), en un hilo
         let job = u.clone();
-        self.spawn_io(
+        self.hist_io(
             move || match &job {
                 Undo::Rename { from, to } => {
                     let (a, b) = if is_redo { (from, to) } else { (to, from) };
@@ -470,7 +537,7 @@ impl App {
                     }
                     None
                 }
-                Undo::Trashed(items) => extras::restore_paths(items).err(),
+                Undo::Trashed(items) | Undo::Generated(items) => extras::restore_paths(items).err(),
                 _ => None,
             },
             move |a, err| match err {
@@ -493,7 +560,7 @@ impl App {
     /// (al rehacer, vuelve a ella antes de mover).
     fn history_moves(&mut self, pairs: Vec<(PathBuf, PathBuf)>, replaced: Vec<PathBuf>, is_redo: bool) {
         let (p2, r2) = (pairs.clone(), replaced.clone());
-        self.spawn_io(
+        self.hist_io(
             move || {
                 let (mut ok, mut xdev, mut err) = (Vec::new(), Vec::new(), None::<String>);
                 // (a, b) de cada paso; al deshacer, de lo nuevo a lo original
@@ -510,22 +577,37 @@ impl App {
                     }
                 } else {
                     for (k, (a, b)) in steps.iter().enumerate() {
+                        let mut trashed_now = false;
                         if is_redo && r2.contains(b) && crate::vfs::fs::symlink_metadata(b).is_ok() {
                             // rehacer «reemplazar»: lo recuperado vuelve a la papelera
                             if let Err(e) = extras::trash_delete(b) {
                                 err = Some(format!("{}: {e}", b.display()));
                                 break;
                             }
+                            trashed_now = true;
                         }
+                        // si el paso no se puede hacer con `rename`, lo enviado a la papelera vuelve a su
+                        // sitio: entre discos lo reemplaza la tarea de copia (que sólo lo retira cuando lo
+                        // nuevo está completo), y ante un error no debe quedar nada fuera de su sitio
+                        let put_back = |b: &PathBuf| if trashed_now { extras::restore_paths(std::slice::from_ref(b)).err() } else { None };
                         // al deshacer «Combinar» la carpeta de origen ya no existe (se borró al vaciarse)
                         if let Some(d) = b.parent().filter(|d| crate::vfs::fs::symlink_metadata(d).is_err()) {
                             let _ = crate::vfs::fs::create_dir_all(d);
                         }
                         match rename_undo(a, b) {
                             Ok(()) => ok.push(k),
-                            Err((true, _)) => xdev.push(k),
+                            Err((true, _)) => {
+                                if let Some(e) = put_back(b) {
+                                    err = Some(format!("{}: {e}", b.display()));
+                                    break;
+                                }
+                                xdev.push(k)
+                            }
                             Err((false, e)) => {
-                                err = Some(e);
+                                err = Some(match put_back(b) {
+                                    Some(e2) => format!("{e}; {}: {e2}", b.display()),
+                                    None => e,
+                                });
                                 break;
                             }
                         }
@@ -558,14 +640,17 @@ impl App {
                     a.say(tf("No se pudo deshacer: {e}", &[&e]), true);
                 }
                 // otro sistema de archivos: se copia y se borra el origen, como al mover, sin pisar nada
-                let mut groups: Vec<(PathBuf, Vec<(PathBuf, PathBuf)>)> = Vec::new();
+                // al rehacer, lo que reemplazaba algo va en su propio grupo con «Reemplazar» (lo de
+                // destino se retira a la papelera sólo cuando la copia está completa)
+                let mut groups: Vec<(PathBuf, bool, Vec<(PathBuf, PathBuf)>)> = Vec::new();
                 let mut odd = Vec::new();
                 for (k, (o, n)) in pick(&xdev).into_iter().enumerate() {
                     let (src, dst) = if is_redo { (o.clone(), n.clone()) } else { (n.clone(), o.clone()) };
+                    let repl = is_redo && replaced.contains(&n);
                     match dst.parent().filter(|_| src.file_name() == dst.file_name()) {
-                        Some(d) => match groups.iter_mut().find(|(g, _)| g == d) {
-                            Some((_, v)) => v.push((o, n)),
-                            None => groups.push((d.to_path_buf(), vec![(o, n)])),
+                        Some(d) => match groups.iter_mut().find(|(g, r, _)| g == d && *r == repl) {
+                            Some((_, _, v)) => v.push((o, n)),
+                            None => groups.push((d.to_path_buf(), repl, vec![(o, n)])),
                         },
                         None => odd.push(xdev[k]),
                     }
@@ -578,10 +663,11 @@ impl App {
                         a.say(tf("No se pudo deshacer: {e}", &[&n.display()]), true);
                     }
                 }
-                for (dst, v) in groups {
+                for (dst, repl, v) in groups {
                     let srcs = v.iter().map(|(o, n)| if is_redo { o.clone() } else { n.clone() }).collect();
                     let restore = if is_redo { Vec::new() } else { replaced.iter().filter(|r| v.iter().any(|(_, n)| n == *r)).cloned().collect() };
-                    a.start_op(Op::Copy { srcs, dst, mv: true, policy: Policy::Skip }, OpMeta::MoveBack { done: make(v), to_redo: !is_redo, restore });
+                    let policy = if repl { Policy::Replace } else { Policy::Skip };
+                    a.start_op(Op::Copy { srcs, dst, mv: true, policy }, OpMeta::MoveBack { done: make(v), to_redo: !is_redo, restore });
                 }
                 a.preview = None;
                 a.refresh_keep();
@@ -590,6 +676,11 @@ impl App {
     }
 
     pub(super) fn poll_op(&mut self) {
+        // en el navegador, un archivo soltado sin `flush` cuyo envío falló: que no pase en silencio
+        #[cfg(target_arch = "wasm32")]
+        if let Some(e) = crate::vfs::fs::take_drop_error() {
+            self.say(tf("Error: {e}{}", &[&e, &String::new()]), true);
+        }
         let Some(op) = self.op.clone() else {
             if let Some((o, m)) = self.queue.pop_front() {
                 self.start_op(o, m);
@@ -609,7 +700,7 @@ impl App {
             let ann = std::mem::take(&mut self.ux.op_ann);
             // comprimido protegido: se pide la contraseña y se repite la extracción
             if let (Some(e), Some((src, dst))) = (errs.first().filter(|e| *e == crate::archive::NEED_PASS || *e == crate::archive::BAD_PASS), self.op_unzip.take()) {
-                let _ = crate::vfs::fs::remove_dir_all(&dst);
+                discard_dir(&dst);
                 self.dlg = Dlg::ArchPass(ArchPass { src, dst, meta, pass: String::new(), show: false, wrong: e == crate::archive::BAD_PASS, focus: true });
                 return;
             }
@@ -623,12 +714,18 @@ impl App {
                         }
                         enter = Some(root);
                     } else {
-                        let _ = crate::vfs::fs::remove_dir_all(&root);
+                        discard_dir(&root);
                     }
                 }
-                OpMeta::Copy { mv, replay } if !pairs.is_empty() => {
+                OpMeta::Copy { mv, replay, batch } if !pairs.is_empty() => {
                     // con «Combinar» puede haber reemplazado archivos sueltos
-                    self.push_undo(copy_undo(mv, pairs.clone(), &trashed), !replay);
+                    let u = copy_undo(mv, pairs.clone(), &trashed);
+                    // las tareas de un mismo rehacer forman una sola entrada
+                    let joined = batch != 0 && batch == self.last_batch && self.undo_stack.last_mut().is_some_and(|top| join_undo(top, &u));
+                    if !joined {
+                        self.push_undo(u, !replay);
+                    }
+                    self.last_batch = batch;
                 }
                 OpMeta::Replace { mv, names } if !pairs.is_empty() => {
                     // lo reemplazado que fue a la papelera: deshacer lo recupera (al mover y al copiar)
@@ -737,4 +834,20 @@ impl App {
         self.save_cfg();
         self.spawn_sort();
     }
+}
+
+/// Borra una carpeta sin bloquear la interfaz: se aparta enseguida con un `rename` (así la ruta queda
+/// libre para volver a usarla) y se borra en un hilo; si no se puede apartar, se borra en el hilo
+/// igualmente con su nombre.
+pub(super) fn discard_dir(p: &Path) {
+    if crate::vfs::fs::symlink_metadata(p).is_err() {
+        return;
+    }
+    let n = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let name = p.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+    let aside = p.with_file_name(format!(".{name}.fbdel-{n:x}"));
+    let target = if crate::vfs::fs::rename(p, &aside).is_ok() { aside } else { p.to_path_buf() };
+    crate::vfs::thread::spawn(move || {
+        let _ = crate::vfs::fs::remove_dir_all(&target);
+    });
 }

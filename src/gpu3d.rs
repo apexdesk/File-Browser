@@ -4,7 +4,8 @@
 //! compilación) el visor vuelve al rasterizador por software (`mesh3d::render`).
 use crate::mesh3d::Mesh;
 use eframe::egui_glow::{self, glow, glow::HasContext, ShaderVersion};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use crate::vfs::sync::Mutex;
 
 pub enum State {
     /// aún no se ha creado nada (se hace en la primera pasada de dibujo)
@@ -23,54 +24,105 @@ pub fn shared() -> Shared {
 }
 
 pub fn failed(s: &Shared) -> bool {
-    matches!(*s.lock().unwrap(), State::Failed)
+    matches!(*crate::thumbs::lock(s), State::Failed)
+}
+
+/// Objetos de GPU que ya no se usan, pendientes de borrar en su propio contexto.
+#[derive(Clone, Copy)]
+enum Dead {
+    Program(glow::Program),
+    Buffer(glow::Buffer),
+    Array(glow::VertexArray),
+    Texture(glow::Texture),
+}
+
+/// Lo soltado espera aquí, con el contexto al que pertenece: al cerrar la vista previa en su ventana
+/// propia, el `Drop` puede ocurrir con otro contexto activo (el de la ventana principal) y borrar
+/// ahí sería borrar objetos ajenos. Se borran en la siguiente pasada de dibujo de su contexto; si
+/// éste ya no vuelve a dibujar (ventana cerrada), desaparecen con él.
+static GRAVE: crate::vfs::sync::Mutex<Vec<(usize, Dead)>> = crate::vfs::sync::Mutex::new(Vec::new());
+
+fn bury(gl: &Arc<glow::Context>, dead: &[Dead]) {
+    let key = Arc::as_ptr(gl) as usize;
+    let mut g = crate::thumbs::lock(&GRAVE);
+    g.extend(dead.iter().map(|d| (key, *d)));
+}
+
+/// Borra lo pendiente de `gl` (llamada dentro de una pasada de dibujo, con ese contexto activo).
+fn sweep(gl: &Arc<glow::Context>) {
+    let key = Arc::as_ptr(gl) as usize;
+    let mine: Vec<Dead> = {
+        let mut g = crate::thumbs::lock(&GRAVE);
+        let (mine, rest): (Vec<_>, Vec<_>) = g.drain(..).partition(|(k, _)| *k == key);
+        *g = rest;
+        mine.into_iter().map(|(_, d)| d).collect()
+    };
+    // SAFETY: objetos creados con este mismo contexto (la clave es su dirección), que está activo
+    // durante la pasada de dibujo; cada uno se apuntó una sola vez, al soltar su dueño.
+    unsafe {
+        for d in mine {
+            match d {
+                Dead::Program(p) => gl.delete_program(p),
+                Dead::Buffer(b) => gl.delete_buffer(b),
+                Dead::Array(a) => gl.delete_vertex_array(a),
+                Dead::Texture(t) => gl.delete_texture(t),
+            }
+        }
+    }
 }
 
 /// ¿Aún no se ha intentado crear los recursos de GPU?
 pub fn pending(s: &Shared) -> bool {
-    matches!(*s.lock().unwrap(), State::Empty)
+    matches!(*crate::thumbs::lock(s), State::Empty)
 }
 
 pub struct Gpu {
     gl: Arc<glow::Context>,
     vao: glow::VertexArray,
     vbo: glow::Buffer,
+    /// colores por vértice (sólo si la malla los tiene)
+    cbo: Option<glow::Buffer>,
     prog: glow::Program,
     n: i32,
 }
 
 impl Drop for Gpu {
     fn drop(&mut self) {
-        // SAFETY: objetos creados en `build` con este mismo contexto y borrados sólo aquí. El estado
-        // se suelta en el hilo de la interfaz, donde eframe (glow) tiene el contexto activo.
-        unsafe {
-            self.gl.delete_program(self.prog);
-            self.gl.delete_buffer(self.vbo);
-            self.gl.delete_vertex_array(self.vao);
-        }
+        // no se borra aquí: el contexto activo puede ser otro (ver `GRAVE`)
+        let mut dead = vec![Dead::Program(self.prog), Dead::Buffer(self.vbo), Dead::Array(self.vao)];
+        dead.extend(self.cbo.map(Dead::Buffer));
+        bury(&self.gl, &dead);
     }
 }
 
 const VS: &str = "
 in vec3 a_pos;
+in vec3 a_col;
 uniform vec3 u_center;
 uniform vec4 u_rot;
 uniform vec2 u_scale;
 uniform float u_inv;
+uniform vec2 u_pan;
+uniform float u_persp;
 out vec3 v_pos;
+out vec3 v_col;
 void main() {
     vec3 p = a_pos - u_center;
     float x1 = p.x * u_rot.y - p.y * u_rot.x;
     float y1 = p.x * u_rot.x + p.y * u_rot.y;
     vec3 r = vec3(x1, p.z * u_rot.w + y1 * u_rot.z, y1 * u_rot.w - p.z * u_rot.z);
     v_pos = r;
-    gl_Position = vec4(r.x * u_scale.x, r.y * u_scale.y, r.z * u_inv, 1.0);
+    v_col = a_col;
+    float w = max(1.0 + r.z * u_inv * u_persp, 0.05);
+    gl_Position = vec4(r.x * u_scale.x + u_pan.x * w, r.y * u_scale.y + u_pan.y * w, r.z * u_inv, w);
 }
 ";
 
 const FS: &str = "
 in vec3 v_pos;
+in vec3 v_col;
 uniform vec3 u_base;
+uniform float u_vcol;
 out vec4 o_color;
 void main() {
     vec3 n = cross(dFdx(v_pos), dFdy(v_pos));
@@ -80,7 +132,7 @@ void main() {
     vec3 l1 = normalize(vec3(-0.35, 0.55, -0.75));
     vec3 l2 = normalize(vec3(0.6, -0.2, -0.4));
     float lit = min(abs(dot(n, l1)) * 0.75 + abs(dot(n, l2)) * 0.25, 1.0);
-    o_color = vec4(u_base * (0.22 + 0.78 * lit), 1.0);
+    o_color = vec4(mix(u_base, v_col, u_vcol) * (0.22 + 0.78 * lit), 1.0);
 }
 ";
 
@@ -115,6 +167,7 @@ fn build(gl: &Arc<glow::Context>, m: &Mesh) -> Option<Gpu> {
             shaders.push(sh);
         }
         gl.bind_attrib_location(prog, 0, "a_pos");
+        gl.bind_attrib_location(prog, 1, "a_col");
         gl.link_program(prog);
         let linked = gl.get_program_link_status(prog);
         for s in shaders {
@@ -133,15 +186,35 @@ fn build(gl: &Arc<glow::Context>, m: &Mesh) -> Option<Gpu> {
         gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STATIC_DRAW);
         gl.enable_vertex_attrib_array(0);
         gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 12, 0);
+        // color de cada vértice (el de su triángulo), si la malla lo tiene
+        let cbo = match &m.colors {
+            Some(cols) => {
+                let cbo = gl.create_buffer().ok()?;
+                let per_vertex: Vec<f32> = cols.iter().flat_map(|c| {
+                    let v = [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0];
+                    [v, v, v].into_iter().flatten()
+                }).collect();
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(cbo));
+                let bytes = std::slice::from_raw_parts(per_vertex.as_ptr() as *const u8, per_vertex.len() * 4);
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STATIC_DRAW);
+                gl.enable_vertex_attrib_array(1);
+                gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 12, 0);
+                Some(cbo)
+            }
+            None => None,
+        };
         gl.bind_vertex_array(None);
         gl.bind_buffer(glow::ARRAY_BUFFER, None);
         if gl.get_error() != glow::NO_ERROR {
             gl.delete_program(prog);
             gl.delete_buffer(vbo);
+            if let Some(c) = cbo {
+                gl.delete_buffer(c);
+            }
             gl.delete_vertex_array(vao);
             return None;
         }
-        Some(Gpu { gl: gl.clone(), vao, vbo, prog, n: (m.tris.len() / 3) as i32 })
+        Some(Gpu { gl: gl.clone(), vao, vbo, cbo, prog, n: (m.tris.len() / 3) as i32 })
     }
 }
 
@@ -152,13 +225,19 @@ pub struct Cam {
     pub zoom: f32,
     /// color base de la malla (0..1)
     pub base: [f32; 3],
+    /// desplazamiento de la vista (fracciones del lado menor) y perspectiva
+    pub pan: [f32; 2],
+    pub persp: bool,
+    /// segundos de la animación del modelo (si tiene)
+    pub time: f32,
 }
 
 /// Callback de dibujo para `egui::Shape::Callback`.
 pub fn callback(rect: egui::Rect, mesh: Arc<Mesh>, state: Shared, cam: Cam) -> egui::PaintCallback {
     let cb = egui_glow::CallbackFn::new(move |info, painter| {
         let gl = painter.gl();
-        let mut st = state.lock().unwrap();
+        sweep(gl);
+        let mut st = crate::thumbs::lock(&state);
         if matches!(*st, State::Empty) {
             *st = match mesh.pbr.as_deref().and_then(|p| build_pbr(gl, p)) {
                 Some(g) => State::Pbr(g),
@@ -178,7 +257,7 @@ pub fn callback(rect: egui::Rect, mesh: Arc<Mesh>, state: Shared, cam: Cam) -> e
         let (sp, cp) = cam.pitch.sin_cos();
         let scale = 0.9 * w.min(h) / (2.0 * mesh.radius) * cam.zoom;
         if let State::Pbr(g) = &*st {
-            g.draw(&mesh, (sy, cy, sp, cp), scale, (w, h));
+            g.draw(&mesh, (sy, cy, sp, cp), scale, (w, h), &cam);
             return;
         }
         let State::Ready(g) = &*st else { return };
@@ -198,6 +277,10 @@ pub fn callback(rect: egui::Rect, mesh: Arc<Mesh>, state: Shared, cam: Cam) -> e
             gl.uniform_2_f32(loc("u_scale").as_ref(), 2.0 * scale / w, 2.0 * scale / h);
             gl.uniform_1_f32(loc("u_inv").as_ref(), 1.0 / (1.5 * mesh.radius));
             gl.uniform_3_f32(loc("u_base").as_ref(), cam.base[0], cam.base[1], cam.base[2]);
+            gl.uniform_1_f32(loc("u_vcol").as_ref(), if g.cbo.is_some() { 1.0 } else { 0.0 });
+            let side = w.min(h);
+            gl.uniform_2_f32(loc("u_pan").as_ref(), 2.0 * cam.pan[0] * side / w, 2.0 * cam.pan[1] * side / h);
+            gl.uniform_1_f32(loc("u_persp").as_ref(), if cam.persp { 0.6 } else { 0.0 });
             gl.bind_vertex_array(Some(g.vao));
             gl.draw_arrays(glow::TRIANGLES, 0, g.n);
             gl.bind_vertex_array(None);
@@ -221,6 +304,9 @@ uniform vec3 u_center;
 uniform vec4 u_rot;
 uniform vec2 u_scale;
 uniform float u_inv;
+uniform vec2 u_pan;
+uniform float u_persp;
+uniform mat4 u_model;
 out vec3 v_pos;
 out vec3 v_nrm;
 out vec2 v_uv;
@@ -231,12 +317,13 @@ vec3 rot(vec3 p) {
     return vec3(x1, p.z * u_rot.w + y1 * u_rot.z, y1 * u_rot.w - p.z * u_rot.z);
 }
 void main() {
-    vec3 r = rot(a_pos - u_center);
+    vec3 r = rot((u_model * vec4(a_pos, 1.0)).xyz - u_center);
     v_pos = r;
-    v_nrm = rot(a_nrm);
+    v_nrm = rot(normalize(mat3(u_model) * a_nrm + vec3(0.0, 0.0, 1e-20)));
     v_uv = a_uv;
     v_col = a_col;
-    gl_Position = vec4(r.x * u_scale.x, r.y * u_scale.y, r.z * u_inv, 1.0);
+    float w = max(1.0 + r.z * u_inv * u_persp, 0.05);
+    gl_Position = vec4(r.x * u_scale.x + u_pan.x * w, r.y * u_scale.y + u_pan.y * w, r.z * u_inv, w);
 }
 ";
 
@@ -349,6 +436,8 @@ struct DrawRange {
     first: i32,
     count: i32,
     material: usize,
+    /// primer vértice de la primitiva en el VBO (para subir sus vértices deformados)
+    base: usize,
 }
 
 pub struct PbrGpu {
@@ -364,17 +453,10 @@ pub struct PbrGpu {
 
 impl Drop for PbrGpu {
     fn drop(&mut self) {
-        // SAFETY: como en `Gpu`: objetos propios del contexto, borrados una sola vez en el hilo de la interfaz.
-        unsafe {
-            for t in self.tex.iter().flatten() {
-                self.gl.delete_texture(*t);
-            }
-            self.gl.delete_texture(self.white);
-            self.gl.delete_program(self.prog);
-            self.gl.delete_buffer(self.vbo);
-            self.gl.delete_buffer(self.ebo);
-            self.gl.delete_vertex_array(self.vao);
-        }
+        // como en `Gpu`: se apunta y se borra en la próxima pasada de su contexto
+        let mut dead: Vec<Dead> = self.tex.iter().flatten().map(|t| Dead::Texture(*t)).collect();
+        dead.extend([Dead::Texture(self.white), Dead::Program(self.prog), Dead::Buffer(self.vbo), Dead::Buffer(self.ebo), Dead::Array(self.vao)]);
+        bury(&self.gl, &dead);
     }
 }
 
@@ -400,7 +482,7 @@ fn build_pbr(gl: &Arc<glow::Context>, p: &crate::pbr::Pbr) -> Option<PbrGpu> {
         verts.extend_from_slice(&pr.verts);
         let first = idx.len() as i32;
         idx.extend(pr.indices.iter().map(|i| i + base));
-        ranges.push(DrawRange { first, count: pr.indices.len() as i32, material: pr.material });
+        ranges.push(DrawRange { first, count: pr.indices.len() as i32, material: pr.material, base: base as usize });
     }
     if idx.is_empty() {
         return None;
@@ -448,7 +530,9 @@ fn build_pbr(gl: &Arc<glow::Context>, p: &crate::pbr::Pbr) -> Option<PbrGpu> {
         let ebo = gl.create_buffer().ok()?;
         gl.bind_vertex_array(Some(vao));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, std::slice::from_raw_parts(verts.as_ptr() as *const u8, verts.len() * 4), glow::STATIC_DRAW);
+        // con animación deformable los vértices se reescriben en cada fotograma
+        let usage = if p.anim.is_some() { glow::DYNAMIC_DRAW } else { glow::STATIC_DRAW };
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, std::slice::from_raw_parts(verts.as_ptr() as *const u8, verts.len() * 4), usage);
         let stride = (STRIDE * 4) as i32;
         for (loc, size, off) in [(0u32, 3, 0), (1, 3, 12), (2, 2, 24), (3, 4, 32)] {
             gl.enable_vertex_attrib_array(loc);
@@ -503,7 +587,7 @@ fn build_pbr(gl: &Arc<glow::Context>, p: &crate::pbr::Pbr) -> Option<PbrGpu> {
 }
 
 impl PbrGpu {
-    fn draw(&self, mesh: &Mesh, rot: (f32, f32, f32, f32), scale: f32, size: (f32, f32)) {
+    fn draw(&self, mesh: &Mesh, rot: (f32, f32, f32, f32), scale: f32, size: (f32, f32), cam: &Cam) {
         let Some(p) = mesh.pbr.as_deref() else { return };
         let gl = &*self.gl;
         let (w, h) = size;
@@ -520,11 +604,34 @@ impl PbrGpu {
             gl.uniform_4_f32(loc("u_rot").as_ref(), rot.0, rot.1, rot.2, rot.3);
             gl.uniform_2_f32(loc("u_scale").as_ref(), 2.0 * scale / w, 2.0 * scale / h);
             gl.uniform_1_f32(loc("u_inv").as_ref(), 1.0 / (1.5 * mesh.radius));
+            let side = w.min(h);
+            gl.uniform_2_f32(loc("u_pan").as_ref(), 2.0 * cam.pan[0] * side / w, 2.0 * cam.pan[1] * side / h);
+            gl.uniform_1_f32(loc("u_persp").as_ref(), if cam.persp { 0.6 } else { 0.0 });
             for i in 0..5 {
                 gl.uniform_1_i32(loc(&format!("u_t{i}")).as_ref(), i);
             }
             let (l_base, l_mr, l_emis, l_flags, l_mode, l_cut, l_ns, l_os) =
                 (loc("u_base"), loc("u_mr"), loc("u_emis"), loc("u_flags"), loc("u_mode"), loc("u_cut"), loc("u_nscale"), loc("u_ostr"));
+            // pose del instante (animación de nodos) o la de reposo
+            let l_model = loc("u_model");
+            let poses = p.anim.as_ref().map(|a| a.poses(cam.time, &p.prims));
+            // las deformadas (esqueleto, morph targets): sus vértices de este instante al VBO
+            if let Some(ps) = &poses {
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+                for ((pose, pr), r) in ps.iter().zip(&p.prims).zip(&self.ranges) {
+                    let crate::pbr::Pose::Verts(v) = pose else { continue };
+                    let nv = v.len() / 6;
+                    if pr.verts.len() != nv * crate::pbr::STRIDE {
+                        continue;
+                    }
+                    let mut full = pr.verts.clone();
+                    for i in 0..nv {
+                        full[i * crate::pbr::STRIDE..i * crate::pbr::STRIDE + 6].copy_from_slice(&v[i * 6..i * 6 + 6]);
+                    }
+                    gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, (r.base * crate::pbr::STRIDE * 4) as i32, std::slice::from_raw_parts(full.as_ptr() as *const u8, full.len() * 4));
+                }
+                gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            }
             gl.bind_vertex_array(Some(self.vao));
             // primero opacos y recortes; luego los translúcidos sin escribir profundidad
             for pass in 0..2 {
@@ -535,8 +642,13 @@ impl PbrGpu {
                 } else {
                     gl.disable(glow::BLEND);
                 }
-                for r in &self.ranges {
+                for (ri, r) in self.ranges.iter().enumerate() {
                     let Some(m) = p.materials.get(r.material) else { continue };
+                    let model = match poses.as_ref().and_then(|d| d.get(ri)) {
+                        Some(crate::pbr::Pose::Rigid(m)) => *m,
+                        _ => crate::pbr::IDENT,
+                    };
+                    gl.uniform_matrix_4_f32_slice(l_model.as_ref(), false, &model);
                     if (m.alpha_mode == 2) != (pass == 1) {
                         continue;
                     }

@@ -1,14 +1,23 @@
 <!doctype html>
-<html lang="es">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <title>File Browser</title>
-<style>html,body{margin:0;height:100%;background:#17181c;overflow:hidden}canvas{width:100%;height:100%;display:block;outline:none}</style>
+<style>
+html,body{margin:0;height:100%;background:#17181c;overflow:hidden;color:#c9ccd4;font:15px system-ui,sans-serif}
+canvas{width:100%;height:100%;display:block;outline:none;touch-action:none}
+#fb_status{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center;padding:24px}
+#fb_status.err{color:#ff8a8a}
+#fb_spin{width:34px;height:34px;border:3px solid #3a3d46;border-top-color:#7aa2ff;border-radius:50%;animation:s 0.9s linear infinite}
+#fb_status.err #fb_spin{display:none}
+@keyframes s{to{transform:rotate(360deg)}}
+</style>
 </head>
 <body>
 <canvas id="fb_canvas"></canvas>
+<div id="fb_status"><div id="fb_spin"></div><div id="fb_msg">Loading…</div></div>
 <script type="module" src="boot.js"></script>
 </body>
 </html>

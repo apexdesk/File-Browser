@@ -603,11 +603,33 @@ pub(super) fn list_drives() -> Vec<Place> {
 
 /// Fecha de una carpeta vigilada; `UNIX_EPOCH` si ya no existe (otro error: `None`, sin cambios).
 fn watch_stamp(p: &Path) -> Option<SystemTime> {
-    match crate::vfs::fs::metadata(p) {
-        Ok(m) => m.modified().ok(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(SystemTime::UNIX_EPOCH),
-        Err(_) => None,
+    let dir_m = match crate::vfs::fs::metadata(p) {
+        Ok(m) => m.modified().ok()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(SystemTime::UNIX_EPOCH),
+        Err(_) => return None,
+    };
+    // la fecha de la carpeta sólo cambia al crear, borrar o renombrar dentro: lo que cambia un archivo
+    // que ya estaba (tamaño, fecha) se ve con una huella de nombre, tamaño y fecha de cada elemento.
+    // En carpetas enormes no se hace (sería un `stat` por elemento cada pocos segundos).
+    const MAX: usize = 5000;
+    use std::hash::{Hash, Hasher};
+    let mut acc = 0u64;
+    if let Ok(rd) = crate::vfs::fs::read_dir(p) {
+        for (n, de) in rd.flatten().enumerate() {
+            if n >= MAX {
+                return Some(dir_m);
+            }
+            let Ok(md) = de.metadata() else { continue };
+            let t = md.modified().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+            // una suma: no depende del orden en que el sistema lista los elementos
+            let mut eh = std::collections::hash_map::DefaultHasher::new();
+            (de.file_name(), md.len(), t).hash(&mut eh);
+            acc = acc.wrapping_add(eh.finish());
+        }
     }
+    let fp = acc % 1_000_000_000;
+    // la huella va en los nanosegundos (sólo se compara si cambia; nunca da UNIX_EPOCH)
+    Some(dir_m + Duration::from_nanos(fp.max(1)))
 }
 
 /// Número del último intento de conexión (ver `start_mount`).
@@ -617,9 +639,11 @@ impl App {
     /// Hace `work` (E/S que puede tardar, p. ej. en una carpeta de red) en un hilo y, al terminar,
     /// ejecuta `done` con su resultado en el hilo de la interfaz.
     pub(super) fn spawn_io<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static, done: impl FnOnce(&mut App, T) + Send + 'static) {
-        let (q, ctx) = (self.io_done.clone(), self.ctx.clone());
+        let (q, ctx, jobs) = (self.io_done.clone(), crate::vfs::bg(&self.ctx), self.io_jobs.clone());
+        jobs.fetch_add(1, Ordering::AcqRel);
         crate::vfs::thread::spawn(move || {
             let r = work();
+            jobs.fetch_sub(1, Ordering::AcqRel);
             crate::thumbs::lock(&q).push(Box::new(move |a: &mut App| done(a, r)));
             ctx.request_repaint();
         });
@@ -702,12 +726,12 @@ impl App {
 
     /// Hilo único que vigila la fecha de las carpetas de los paneles (`watch_paths`) y deja el
     /// resultado en `watch_res` sólo cuando cambia. Termina cuando se suelta `watch_wake`.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(web_st))]
     fn start_watcher(&mut self) {
         let (tx, rx) = channel::<()>();
         self.watch_wake = Some(tx);
-        let (paths, slot, vis, ctx) = (self.watch_paths.clone(), self.watch_res.clone(), self.vis_state.clone(), self.ctx.clone());
-        let r = std::thread::Builder::new().name("fb-watch".into()).spawn(move || {
+        let (paths, slot, vis, ctx) = (self.watch_paths.clone(), self.watch_res.clone(), self.vis_state.clone(), crate::vfs::bg(&self.ctx));
+        let r = crate::vfs::thread::Builder::new().name("fb-watch".into()).spawn(move || {
             let mut last: Vec<(PathBuf, Option<SystemTime>)> = Vec::new();
             loop {
                 // con foco cada 2 s, sin foco cada 6 s; minimizada, nada (despierta al volver)
@@ -717,7 +741,7 @@ impl App {
                     1 => 6,
                     _ => 3600,
                 };
-                if let Err(std::sync::mpsc::RecvTimeoutError::Disconnected) = rx.recv_timeout(Duration::from_secs(wait)) {
+                if let Err(std::sync::mpsc::RecvTimeoutError::Disconnected) = crate::vfs::recv_timeout(&rx, Duration::from_secs(wait)) {
                     break;
                 }
                 if vis.load(Ordering::Relaxed) == 0 {
@@ -760,9 +784,9 @@ impl App {
                 false
             }
         };
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(web_st))]
         {
-            let _ = was;
+            let _ = (was, focused);
             if self.watch_wake.is_none() && self.last_check.elapsed() > Duration::from_secs(5) {
                 // (si no se pudo crear el hilo, se reintenta de vez en cuando)
                 self.last_check = Instant::now();
@@ -774,7 +798,7 @@ impl App {
                 }
             }
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(web_st)]
         {
             // sin hilos: se consulta aquí, cada 3 s y sólo con foco
             let _ = was;
@@ -803,11 +827,42 @@ impl App {
                         }
                         self.swap_pane();
                     }
-                    if self.cwd == path && self.vmode == VMode::Dir && !self.loading && !path.v_exists() {
-                        let up = path.ancestors().skip(1).find(|a| a.v_is_dir()).map(Path::to_path_buf);
-                        let to = up.or_else(|| self.home.clone()).unwrap_or_else(|| PathBuf::from("/"));
-                        self.say(t("La carpeta ya no existe").into(), true);
-                        self.navigate(to);
+                    if self.cwd == path && self.vmode == VMode::Dir && !self.loading && !self.gone_pending {
+                        self.gone_pending = true;
+                        // el vigilante ya vio que no existe; buscar la carpeta más cercana que quede
+                        // también toca el disco (puede ser de red): en un hilo
+                        let (gone, home) = (path.clone(), self.home.clone());
+                        self.spawn_io(
+                            move || {
+                                if gone.v_exists() {
+                                    return None;
+                                }
+                                let up = gone.ancestors().skip(1).find(|a| a.v_is_dir()).map(Path::to_path_buf);
+                                Some(up.or(home).unwrap_or_else(|| PathBuf::from("/")))
+                            },
+                            {
+                                let path = path.clone();
+                                move |a, to: Option<PathBuf>| {
+                                a.gone_pending = false;
+                                let Some(to) = to else { return };
+                                for other in [false, true] {
+                                    if other {
+                                        if !a.other.as_deref().is_some_and(|o| o.cwd == path) {
+                                            continue;
+                                        }
+                                        a.swap_pane();
+                                    }
+                                    if a.cwd == path && a.vmode == VMode::Dir {
+                                        a.say(t("La carpeta ya no existe").into(), true);
+                                        a.navigate(to.clone());
+                                    }
+                                    if other {
+                                        a.swap_pane();
+                                    }
+                                }
+                                }
+                            },
+                        );
                     }
                     if other {
                         self.swap_pane();
@@ -1021,7 +1076,7 @@ impl App {
         if self.drives_busy.swap(true, Ordering::Relaxed) {
             return;
         }
-        let (slot, flag, ctx) = (self.drives_slot.clone(), self.drives_busy.clone(), self.ctx.clone());
+        let (slot, flag, ctx) = (self.drives_slot.clone(), self.drives_busy.clone(), crate::vfs::bg(&self.ctx));
         crate::vfs::thread::spawn(move || {
             let v = (list_drives(), tools::all_roots());
             *crate::thumbs::lock(&slot) = Some(v);
@@ -1035,7 +1090,7 @@ impl App {
         if self.net_refreshing.swap(true, Ordering::Relaxed) {
             return;
         }
-        let (slot, flag, ctx) = (self.net_list.clone(), self.net_refreshing.clone(), self.ctx.clone());
+        let (slot, flag, ctx) = (self.net_list.clone(), self.net_refreshing.clone(), crate::vfs::bg(&self.ctx));
         crate::vfs::thread::spawn(move || {
             let v = list_network();
             *crate::thumbs::lock(&slot) = Some(v);

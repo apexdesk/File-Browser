@@ -16,7 +16,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering as AO;
 use std::sync::mpsc::sync_channel;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use crate::vfs::sync::Mutex;
 
 /// Texto plano: se lee como mucho esto de cada archivo.
 const TEXT_MAX: u64 = 16 << 20;
@@ -36,24 +37,36 @@ const REMOTE_TOTAL_MAX: u64 = 128 << 20;
 struct Remote {
     used: AtomicU64,
     skipped: AtomicUsize,
+    /// archivos examinados sólo en parte (texto de más de `TEXT_MAX`, documentos más allá de
+    /// `DOC_PAGES` páginas o de más de `DOC_MAX`)
+    partial: AtomicUsize,
 }
 
-/// Aviso pendiente de cada búsqueda (por la dirección de su `Search`) que dejó archivos sin examinar.
-static NOTES: Mutex<Vec<(usize, std::sync::Weak<Search>, usize)>> = Mutex::new(Vec::new());
+/// Aviso pendiente de cada búsqueda (por la dirección de su `Search`) que dejó archivos sin examinar
+/// (del servidor) o examinados sólo en parte (muy grandes).
+static NOTES: Mutex<Vec<(usize, std::sync::Weak<Search>, usize, usize)>> = Mutex::new(Vec::new());
 
-/// Aviso (ya traducido) de la búsqueda `st` si dejó archivos del servidor sin examinar; sólo una vez.
+/// Aviso (ya traducido) de la búsqueda `st` si dejó archivos sin examinar del todo; sólo una vez.
 pub fn take_note(st: &Arc<Search>) -> Option<String> {
     let mut g = NOTES.lock().unwrap_or_else(|e| e.into_inner());
     let key = Arc::as_ptr(st) as usize;
-    let i = g.iter().position(|(k, w, _)| *k == key && w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, st)))?;
-    let n = g.remove(i).2;
-    Some(crate::i18n::tf("{} archivos del servidor no se examinaron: más de 8 MB cada uno o más de 128 MB descargados en total", &[&n]))
+    let i = g.iter().position(|(k, w, _, _)| *k == key && w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, st)))?;
+    let (_, _, skipped, partial) = g.remove(i);
+    let mut out = Vec::new();
+    if skipped > 0 {
+        out.push(crate::i18n::tf("{} archivos del servidor no se examinaron: más de 8 MB cada uno o más de 128 MB descargados en total", &[&skipped]));
+    }
+    if partial > 0 {
+        out.push(crate::i18n::tf("{} archivos sólo se examinaron en parte: más de 16 MB de texto o más de 300 páginas", &[&partial]));
+    }
+    (!out.is_empty()).then(|| out.join(" · "))
 }
 
 pub fn spawn(roots: Vec<PathBuf>, needle: String, hidden: bool, ctx: egui::Context) -> Arc<Search> {
+    let ctx = crate::vfs::bg(&ctx);
     let st = Arc::new(Search::default());
     let s = st.clone();
-    crate::vfs::thread::spawn(move || {
+    crate::vfs::spawn_bg(move || {
         let needle = crate::tools::fold(&needle);
         let n = crate::vfs::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 6);
         let (tx, rx) = sync_channel::<PathBuf>(256);
@@ -61,9 +74,9 @@ pub fn spawn(roots: Vec<PathBuf>, needle: String, hidden: bool, ctx: egui::Conte
         let found = Arc::new(AtomicUsize::new(0));
         let remote = Arc::new(Remote::default());
         let mut workers = Vec::new();
-        // sin hilos (web) no hay trabajadores esperando en el canal: se examina en el propio recorrido
-        for _ in 0..if crate::vfs::WEB { 0 } else { n } {
-            let (rx, s, needle, found, ctx, remote) = (rx.clone(), s.clone(), needle.clone(), found.clone(), ctx.clone(), remote.clone());
+        // sin hilos (web `web_st`) no hay trabajadores esperando en el canal: se examina en el propio recorrido
+        for _ in (0..n).filter(|_| crate::vfs::THREADS) {
+            let (rx, s, needle, found, ctx, remote) = (rx.clone(), s.clone(), needle.clone(), found.clone(), crate::vfs::bg(&ctx), remote.clone());
             workers.push(crate::vfs::thread::spawn(move || loop {
                 let next = rx.lock().unwrap().recv();
                 let Ok(p) = next else { return };
@@ -82,6 +95,9 @@ pub fn spawn(roots: Vec<PathBuf>, needle: String, hidden: bool, ctx: egui::Conte
         let skip = crate::index::skipped_mounts();
         // un espejo de un servidor que ya no está conectado sólo tiene marcadores sin contenido
         let mut stack: Vec<PathBuf> = roots.into_iter().filter(|r| remote_ok(r)).collect();
+        // carpetas enlazadas ya recorridas (por su ruta real): un enlace que apunta hacia arriba no da vueltas
+        let mut seen: std::collections::HashSet<PathBuf> = stack.iter().filter_map(|r| fs::canonicalize(r).ok()).collect();
+        let mut sent = 0u64;
         'walk: while let Some(dir) = stack.pop() {
             if s.cancel.load(AO::Relaxed) {
                 break;
@@ -98,25 +114,46 @@ pub fn spawn(roots: Vec<PathBuf>, needle: String, hidden: bool, ctx: egui::Conte
                 if !hidden && crate::fsys::is_hidden_entry(&e) {
                     continue;
                 }
-                let Ok(ft) = e.file_type() else { continue };
-                if ft.v_is_dir() {
+                let Ok(mut ft) = e.file_type() else { continue };
+                // un enlace simbólico se sigue: a un archivo, se examina; a una carpeta, se recorre una vez
+                let mut linked_dir = false;
+                if ft.v_is_symlink() {
+                    let Ok(m) = fs::metadata(e.path()) else { continue };
+                    if m.v_is_dir() {
+                        match fs::canonicalize(e.path()) {
+                            Ok(real) if !seen.contains(&real) => {
+                                seen.insert(real);
+                                linked_dir = true
+                            }
+                            _ => continue,
+                        }
+                    } else if !m.v_is_file() {
+                        continue;
+                    }
+                    ft = m.file_type();
+                }
+                if ft.v_is_dir() || linked_dir {
                     let p = e.path();
                     if !pseudo_fs(&p) && !skip.contains(&p) && remote_ok(&p) {
                         stack.push(p);
                     }
                 } else if ft.v_is_file() {
-                    if crate::vfs::WEB {
-                        // cada archivo es una petición al servidor: tope para no dejar la página colgada
-                        if s.scanned.fetch_add(1, AO::Relaxed) >= WEB_MAX_FILES {
+                    // en la web cada archivo es una petición al servidor: tope para no cargarlo sin fin
+                    sent += 1;
+                    if crate::vfs::WEB && sent > WEB_MAX_FILES {
+                        break 'walk;
+                    }
+                    if crate::vfs::THREADS {
+                        if tx.send(e.path()).is_err() {
                             break 'walk;
                         }
+                    } else {
+                        s.scanned.fetch_add(1, AO::Relaxed);
                         let p = e.path();
                         if file_matches(&p, &needle, &s.cancel, &remote) {
                             s.results.lock().unwrap().push((p, false));
                             found.fetch_add(1, AO::Relaxed);
                         }
-                    } else if tx.send(e.path()).is_err() {
-                        break 'walk;
                     }
                 }
             }
@@ -126,10 +163,11 @@ pub fn spawn(roots: Vec<PathBuf>, needle: String, hidden: bool, ctx: egui::Conte
             let _ = w.join();
         }
         let skipped = remote.skipped.load(AO::Relaxed);
-        if skipped > 0 && !s.cancel.load(AO::Relaxed) {
+        let partial = remote.partial.load(AO::Relaxed);
+        if (skipped > 0 || partial > 0) && !s.cancel.load(AO::Relaxed) {
             let mut g = NOTES.lock().unwrap_or_else(|e| e.into_inner());
-            g.retain(|(_, w, _)| w.strong_count() > 0);
-            g.push((Arc::as_ptr(&s) as usize, Arc::downgrade(&s), skipped));
+            g.retain(|(_, w, _, _)| w.strong_count() > 0);
+            g.push((Arc::as_ptr(&s) as usize, Arc::downgrade(&s), skipped, partial));
         }
         s.done.store(true, AO::Release);
         ctx.request_repaint();
@@ -179,36 +217,109 @@ fn file_matches(p: &Path, needle: &str, cancel: &AtomicBool, remote: &Remote) ->
         return false;
     }
     if crate::docview::is_doc_path(p) {
-        return md.len() <= DOC_MAX && doc_contains(p, needle, cancel);
+        if md.len() > DOC_MAX {
+            remote.partial.fetch_add(1, AO::Relaxed);
+            return false;
+        }
+        return doc_contains(p, needle, cancel, remote);
     }
     if md.len() == 0 || (crate::vfs::WEB && md.len() > TEXT_MAX / 8) {
         return false;
     }
     let Ok(f) = fs::File::open(p) else { return false };
-    let mut f = f.take(TEXT_MAX);
-    // primero el principio: un binario (bytes nulos) se descarta sin leer el resto
-    let mut buf = vec![0u8; 4096];
-    let mut got = 0;
-    while got < buf.len() {
-        match f.read(&mut buf[got..]) {
-            Ok(0) => break,
-            Ok(n) => got += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return false,
-        }
+    if md.len() > TEXT_MAX {
+        remote.partial.fetch_add(1, AO::Relaxed);
     }
-    buf.truncate(got);
-    if buf.contains(&0) || cancel.load(AO::Relaxed) {
-        return false;
-    }
-    if f.read_to_end(&mut buf).is_err() {
-        return false;
-    }
-    crate::tools::name_matches(&String::from_utf8_lossy(&buf), needle)
+    text_contains(f.take(TEXT_MAX), needle, cancel)
 }
 
-fn doc_contains(p: &Path, needle: &str, cancel: &AtomicBool) -> bool {
+/// ¿Contiene el texto de `r` la frase (ya plegada)? Se lee por tramos de 1 MB que se solapan lo
+/// justo para no perder una coincidencia partida: la memoria no crece con el tamaño del archivo.
+/// UTF-16 (con marca de orden o con la mitad de los bytes a cero) se convierte; otro binario se descarta.
+fn text_contains(mut r: impl Read, needle: &str, cancel: &AtomicBool) -> bool {
+    const CHUNK: usize = 1 << 20;
+    let mut buf = vec![0u8; CHUNK];
+    let mut carry: Vec<u8> = Vec::new();
+    let mut tail = String::new();
+    // lo que se arrastra de un tramo al siguiente, en caracteres
+    let keep = needle.chars().count() * 2 + 8;
+    let mut utf16: Option<Option<bool>> = None;
+    loop {
+        if cancel.load(AO::Relaxed) {
+            return false;
+        }
+        let mut n = 0;
+        while n < CHUNK {
+            match r.read(&mut buf[n..]) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return false,
+            }
+        }
+        let eof = n < CHUNK;
+        // el principio decide: UTF-16 (marca de orden, o ceros casi sólo en las posiciones de un lado),
+        // binario (bytes nulos) o texto de 8 bits
+        let enc = *utf16.get_or_insert_with(|| {
+            let head = &buf[..n.min(4096)];
+            if head.starts_with(&[0xFF, 0xFE]) {
+                return Some(false);
+            }
+            if head.starts_with(&[0xFE, 0xFF]) {
+                return Some(true);
+            }
+            let half = head.len() / 2;
+            let (even, odd) = head.chunks_exact(2).fold((0usize, 0usize), |(e, o), c| (e + (c[0] == 0) as usize, o + (c[1] == 0) as usize));
+            if half >= 32 && odd * 10 >= half * 4 && even * 20 < half {
+                Some(false)
+            } else if half >= 32 && even * 10 >= half * 4 && odd * 20 < half {
+                Some(true)
+            } else {
+                None
+            }
+        });
+        if enc.is_none() && tail.is_empty() && carry.is_empty() && buf[..n.min(4096)].contains(&0) {
+            return false;
+        }
+        let mut bytes = std::mem::take(&mut carry);
+        bytes.extend_from_slice(&buf[..n]);
+        let text = match enc {
+            Some(be) => {
+                if !eof && bytes.len() % 2 == 1 {
+                    carry.extend(bytes.pop());
+                }
+                let units: Vec<u16> = bytes.chunks_exact(2).map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) }).collect();
+                String::from_utf16_lossy(&units)
+            }
+            None => {
+                // un carácter UTF-8 partido al final del tramo pasa al siguiente
+                if !eof {
+                    if let Err(e) = std::str::from_utf8(&bytes) {
+                        if e.error_len().is_none() {
+                            carry = bytes.split_off(e.valid_up_to());
+                        }
+                    }
+                }
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+        };
+        let hay = std::mem::take(&mut tail) + &text;
+        if crate::tools::name_matches(&hay, needle) {
+            return true;
+        }
+        if eof {
+            return false;
+        }
+        let start = hay.char_indices().rev().nth(keep).map(|(i, _)| i).unwrap_or(0);
+        tail = hay[start..].to_string();
+    }
+}
+
+fn doc_contains(p: &Path, needle: &str, cancel: &AtomicBool, remote: &Remote) -> bool {
     let Ok(mut doc) = crate::docview::open_doc(p) else { return false };
+    if doc.page_count() > DOC_PAGES {
+        remote.partial.fetch_add(1, AO::Relaxed);
+    }
     for page in 0..doc.page_count().min(DOC_PAGES) {
         if cancel.load(AO::Relaxed) {
             return false;

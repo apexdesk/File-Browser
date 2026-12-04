@@ -10,7 +10,8 @@ use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar};
+use crate::vfs::sync::Mutex;
 
 const MAX_IMG: u32 = 3072;
 
@@ -22,6 +23,8 @@ struct Job {
 
 enum Raw {
     Image(Decoded),
+    /// imagen animada (GIF, APNG, WebP): fotogramas y cuánto dura cada uno (ms)
+    Anim(Vec<(Decoded, u32)>),
     Text(TextData),
     Folder(usize, Vec<String>),
     Archive(crate::archive::Listing),
@@ -117,6 +120,30 @@ pub struct Preview {
     /// búsqueda y selección de texto en documentos
     find_open: bool,
     find_text: String,
+    /// cursor del cuadro de búsqueda (en caracteres) y «todo seleccionado» (Ctrl+A)
+    find_cur: usize,
+    find_all: bool,
+    /// contraseña que se está escribiendo para un PDF protegido
+    doc_pw: String,
+    /// «Ir a la página»: lo que se está escribiendo (abierto si es Some)
+    goto_text: Option<String>,
+    /// giro de las páginas del documento, en cuartos de vuelta (R / Mayús+R)
+    doc_rot: u8,
+    /// web: reproductor del navegador para el audio o el vídeo de la vista previa
+    #[cfg(target_arch = "wasm32")]
+    web_media: Option<crate::webmedia::WebMedia>,
+    /// índice del documento abierto (marcadores de un PDF)
+    doc_outline: bool,
+    /// tira de miniaturas de las páginas, y su desplazamiento
+    doc_strip: bool,
+    doc_strip_scroll: f32,
+    /// aviso breve (p. ej. «Enviado a la impresora») y hasta cuándo se ve
+    doc_note: Option<(String, f64)>,
+    /// color con que se tiñe la imagen (blanco: tal cual; la muestra de una fuente, el del texto)
+    tint: Color32,
+    /// animación en curso: fotogramas, su duración, el que se ve, cuándo toca el siguiente y la
+    /// textura (la misma que la del cuerpo `Image`)
+    anim: Option<(Vec<egui::ColorImage>, Vec<u32>, usize, web_time::Instant, egui::TextureHandle)>,
     sel: Option<DocSel>,
     page_runs: Option<(usize, Vec<crate::docview::Run>)>,
     doc_rect: Option<Rect>,
@@ -162,8 +189,11 @@ struct MeshView {
     pitch: f32,
     zoom: f32,
     tex: Option<egui::TextureHandle>,
-    /// parámetros de la última imagen: (ancho, alto, guiñada, inclinación, zoom, oscuro, completa)
-    key: Option<(usize, usize, i32, i32, i32, bool, bool)>,
+    /// desplazamiento de la vista (fracciones del lado menor) y perspectiva (P)
+    pan: [f32; 2],
+    persp: bool,
+    /// parámetros de la última imagen
+    key: Option<MeshKey>,
     dragging: bool,
     /// imagen en preparación en otro hilo (el visor no se bloquea al dibujar)
     job: Option<(MeshKey, std::sync::mpsc::Receiver<Vec<u8>>)>,
@@ -171,7 +201,8 @@ struct MeshView {
     gpu: crate::gpu3d::Shared,
 }
 
-type MeshKey = (usize, usize, i32, i32, i32, bool, bool);
+/// (ancho, alto, guiñada, inclinación, zoom, oscuro, completa, desplazamiento ×1000, perspectiva)
+type MeshKey = (usize, usize, i32, i32, i32, bool, bool, (i32, i32), bool, i64);
 
 /// Gráfico de uso de disco de una carpeta: análisis en curso, árbol resultante y nivel mostrado.
 pub struct UsageView {
@@ -195,8 +226,8 @@ pub struct Worker {
     quit: Arc<std::sync::atomic::AtomicBool>,
     rx: Receiver<(u64, Raw)>,
     generation: u64,
-    /// sin hilos (navegador): el trabajo se hace al pedirlo
-    #[cfg(target_arch = "wasm32")]
+    /// sin hilos (navegador `web_st`): el trabajo se hace al pedirlo
+    #[cfg(web_st)]
     tx: std::sync::mpsc::Sender<(u64, Raw)>,
 }
 
@@ -205,12 +236,12 @@ impl Worker {
         let slot: Arc<(Mutex<Option<Job>>, Condvar)> = Arc::new((Mutex::new(None), Condvar::new()));
         let (tx, rx) = channel();
         let quit = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (s, ctx, q) = (slot.clone(), ctx.clone(), quit.clone());
-        #[cfg(target_arch = "wasm32")]
+        let (s, ctx, q) = (slot.clone(), crate::vfs::bg(ctx), quit.clone());
+        #[cfg(web_st)]
         let _ = (&s, &ctx, &q);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(web_st))]
         let tx2 = tx.clone();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(web_st))]
         crate::thumbs::spawn_decoder("vista previa", move || loop {
             let job = {
                 let mut g = lock(&s.0);
@@ -230,17 +261,17 @@ impl Worker {
             }
             ctx.request_repaint();
         });
-        Worker { slot, quit, rx, generation: 0, #[cfg(target_arch = "wasm32")] tx }
+        Worker { slot, quit, rx, generation: 0, #[cfg(web_st)] tx }
     }
 
     fn submit(&mut self, path: PathBuf, kind: Kind) -> u64 {
         self.generation += 1;
         let job = Job { generation: self.generation, path, kind };
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(web_st)]
         {
             let _ = self.tx.send((job.generation, load_guarded(&job)));
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(web_st))]
         {
             *lock(&self.slot.0) = Some(job);
             self.slot.1.notify_one();
@@ -746,13 +777,77 @@ fn text_raw(path: &std::path::Path) -> Raw {
     Raw::Text(TextData { lines, truncated, gap })
 }
 
+fn anim_ext(p: &std::path::Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "gif" | "png" | "apng" | "webp"))
+}
+
+/// Fotogramas de una imagen animada (GIF, APNG o WebP), reducidos a `max` de lado; None si sólo
+/// tiene uno (se muestra como una imagen normal) o si no cabe en memoria.
+fn decode_anim(path: &std::path::Path, max: u32) -> Option<Vec<(Decoded, u32)>> {
+    use image::AnimationDecoder;
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if crate::vfs::fs::metadata(path).ok()?.len() > 64 << 20 {
+        return None;
+    }
+    let r = std::io::BufReader::new(crate::thumbs::open_regular(path)?);
+    let frames: Box<dyn Iterator<Item = image::ImageResult<image::Frame>>> = match ext.as_str() {
+        "gif" => Box::new(image::codecs::gif::GifDecoder::new(r).ok()?.into_frames()),
+        "webp" => {
+            let d = image::codecs::webp::WebPDecoder::new(r).ok()?;
+            if !d.has_animation() {
+                return None;
+            }
+            Box::new(d.into_frames())
+        }
+        _ => {
+            let d = image::codecs::png::PngDecoder::new(r).ok()?;
+            if !d.is_apng().ok()? {
+                return None;
+            }
+            Box::new(d.apng().ok()?.into_frames())
+        }
+    };
+    let mut out = Vec::new();
+    let mut bytes = 0usize;
+    for f in frames.take(600) {
+        let f = f.ok()?;
+        let (n, d) = f.delay().numer_denom_ms();
+        // los navegadores tratan 0–10 ms como 100 ms
+        let ms = if d == 0 { 100 } else { (n / d).max(1) };
+        let ms = if ms <= 10 { 100 } else { ms.min(10_000) };
+        let img = f.into_buffer();
+        let img = if img.width() > max || img.height() > max {
+            let s = max as f32 / img.width().max(img.height()) as f32;
+            image::imageops::thumbnail(&img, ((img.width() as f32 * s).round() as u32).max(1), ((img.height() as f32 * s).round() as u32).max(1))
+        } else {
+            img
+        };
+        bytes += img.as_raw().len();
+        // tope de memoria: lo que no cabe se queda sin animar
+        if bytes > 384 << 20 {
+            return None;
+        }
+        out.push((Decoded { w: img.width() as usize, h: img.height() as usize, rgba: img.into_raw() }, ms));
+    }
+    (out.len() > 1).then_some(out)
+}
+
 /// `load` con los pánicos atrapados: un archivo raro sólo estropea su propia vista previa.
 fn load_guarded(job: &Job) -> Raw {
     crate::thumbs::guarded(|| load(job)).unwrap_or_else(|| Raw::Err(t("No se pudo mostrar el documento").into()))
 }
 
 fn load(job: &Job) -> Raw {
-    let remote = crate::sftp::is_remote(&job.path);
+    let mut remote = crate::sftp::is_remote(&job.path);
+    // archivo de un servidor SFTP: se descarga sólo si es pequeño, y entonces se ve como uno local
+    // (antes se descargaba igual y acababa en «sin vista previa» para documentos, tablas, fuentes…)
+    if remote && job.kind != Kind::Folder {
+        let small = crate::vfs::fs::metadata(&job.path).map(|m| m.len() <= 32 << 20).unwrap_or(false);
+        if !small || crate::sftp::ensure_local(&job.path).is_err() {
+            return Raw::Binary;
+        }
+        remote = false;
+    }
     // un FIFO, un socket o un dispositivo no se leen nunca (se quedaría bloqueado el hilo)
     if job.kind != Kind::Folder && !remote && crate::vfs::fs::metadata(&job.path).is_ok_and(|m| !m.v_is_file() && !m.v_is_dir()) {
         return Raw::Binary;
@@ -771,7 +866,10 @@ fn load(job: &Job) -> Raw {
             }
             "md" | "markdown" | "mdown" => {
                 if let Some(txt) = read_limited(&job.path, 4 << 20) {
-                    return Raw::Rich(crate::rich::markdown(&txt));
+                    return Raw::Rich(match job.path.parent() {
+                        Some(dir) => crate::rich::markdown_at(&txt, dir),
+                        None => crate::rich::markdown(&txt),
+                    });
                 }
             }
             "csv" | "tsv" => {
@@ -817,13 +915,6 @@ fn load(job: &Job) -> Raw {
             };
         }
     }
-    // archivo de un servidor SFTP: se descarga sólo si es pequeño
-    if !matches!(job.kind, Kind::Folder) && crate::sftp::is_remote(&job.path) {
-        let small = crate::vfs::fs::metadata(&job.path).map(|m| m.len() <= 32 << 20).unwrap_or(false);
-        if !small || crate::sftp::ensure_local(&job.path).is_err() {
-            return Raw::Binary;
-        }
-    }
     match job.kind {
         Kind::Folder => match crate::vfs::fs::read_dir(&job.path) {
             Ok(rd) => {
@@ -848,12 +939,21 @@ fn load(job: &Job) -> Raw {
             Ok(_) => Raw::Binary,
             Err(e) => Raw::Err(tf("{}: {}", &[&t("No se pudo leer el comprimido"), &e])),
         },
+        Kind::Image if anim_ext(&job.path) && let Some(frames) = decode_anim(&job.path, MAX_IMG) => Raw::Anim(frames),
         Kind::Image | Kind::Video => match decode_image(&job.path, MAX_IMG) {
             Some(d) => Raw::Image(d),
             // un vídeo sin fotograma sigue teniendo sus controles; una imagen que no se lee lo dice
             None if job.kind == Kind::Image => {
                 let big = crate::vfs::fs::metadata(&job.path).map(|m| m.len() > 256 << 20).unwrap_or(false);
-                Raw::Err(if big { t("La imagen es demasiado grande para mostrarla") } else { t("No se pudo leer la imagen (dañada o formato no compatible)") }.into())
+                let ext = job.path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                Raw::Err(if big {
+                    t("La imagen es demasiado grande para mostrarla")
+                } else if crate::thumbs::needs_magick(ext) && !crate::imgx::handles(&ext.to_ascii_lowercase()) {
+                    t("Para ver este formato hace falta ImageMagick (orden «magick» o «convert»)")
+                } else {
+                    t("No se pudo leer la imagen (dañada o formato no compatible)")
+                }
+                .into())
             }
             None => Raw::Binary,
         },
@@ -958,7 +1058,20 @@ impl Preview {
             entry_err: None,
             find_open: false,
             find_text: String::new(),
+            find_cur: 0,
+            find_all: false,
             sel: None,
+            doc_pw: String::new(),
+            goto_text: None,
+            doc_rot: 0,
+            #[cfg(target_arch = "wasm32")]
+            web_media: None,
+            doc_outline: false,
+            doc_strip: false,
+            doc_strip_scroll: 0.0,
+            doc_note: None,
+            tint: Color32::WHITE,
+            anim: None,
             page_runs: None,
             doc_rect: None,
             sel_drag: false,
@@ -1016,6 +1129,8 @@ impl Preview {
     /// ¿Este visor puede reproducir su archivo (vídeo con ffmpeg o audio integrado)?
     pub fn can_play(&self) -> bool {
         match self.kind {
+            // la web reproduce con el propio navegador
+            Kind::Video | Kind::Audio if crate::vfs::WEB => true,
             Kind::Video => crate::video::have_ffmpeg(),
             Kind::Audio => crate::audio::supported(),
             _ => false,
@@ -1024,6 +1139,11 @@ impl Preview {
 
     /// Crea el reproductor si hace falta y alterna reproducción/pausa.
     pub fn toggle_play(&mut self, ctx: &egui::Context) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(m) = &self.web_media {
+            m.toggle();
+            return;
+        }
         if self.kind == Kind::Audio && crate::audio::supported() {
             let path = self.path.clone();
             self.audio.get_or_insert_with(|| crate::audio::AudioPlayer::new(ctx, &path)).toggle();
@@ -1092,6 +1212,9 @@ impl Preview {
             if wait.is_zero() {
                 self.doc_pending = false;
                 self.doc = Some(crate::docview::DocView::new(ctx, &self.path));
+                self.doc_rot = 0;
+                self.doc_outline = false;
+                self.doc_strip_scroll = 0.0;
             } else {
                 ctx.request_repaint_after(wait);
             }
@@ -1100,10 +1223,19 @@ impl Preview {
             if generation != self.generation {
                 continue;
             }
+            self.anim = None;
             self.body = match raw {
                 Raw::Image(d) => {
                     let img = crate::thumbs::color_image(ctx, d.w, d.h, &d.rgba);
                     Body::Image(ctx.load_texture("preview", img, egui::TextureOptions::LINEAR))
+                }
+                Raw::Anim(frames) => {
+                    let delays: Vec<u32> = frames.iter().map(|f| f.1).collect();
+                    let imgs: Vec<egui::ColorImage> = frames.iter().map(|(d, _)| crate::thumbs::color_image(ctx, d.w, d.h, &d.rgba)).collect();
+                    let tex = ctx.load_texture("preview", imgs[0].clone(), egui::TextureOptions::LINEAR);
+                    let next = web_time::Instant::now() + std::time::Duration::from_millis(delays[0] as u64);
+                    self.anim = Some((imgs, delays, 0, next, tex.clone()));
+                    Body::Image(tex)
                 }
                 Raw::Text(td) => {
                     self.txt = TextView::at(recall(&self.path).text);
@@ -1116,7 +1248,7 @@ impl Preview {
                     Body::Archive { rows, truncated: l.truncated }
                 }
                 Raw::Mesh(m) => {
-                    self.mesh = Some(MeshView { mesh: Arc::new(m), yaw: -0.6, pitch: 0.5, zoom: 1.0, tex: None, key: None, dragging: false, job: None, gpu: crate::gpu3d::shared() });
+                    self.mesh = Some(MeshView { mesh: Arc::new(m), yaw: -0.6, pitch: 0.5, zoom: 1.0, pan: [0.0, 0.0], persp: false, tex: None, key: None, dragging: false, job: None, gpu: crate::gpu3d::shared() });
                     Body::Mesh
                 }
                 Raw::Doc => {
@@ -1134,6 +1266,11 @@ impl Preview {
                 }
                 Raw::Tables(t) => {
                     let mut tv = crate::table::TableView::new(t);
+                    // bases de datos: las tablas grandes se leen por páginas
+                    if tv.tables.iter().any(|(_, t)| t.paged) {
+                        let db = self.path.clone();
+                        tv.pager = Some(std::sync::Arc::new(move |name: &str, offset: usize| crate::sqlite::read_page(&db, name, offset)));
+                    }
                     let m = recall(&self.path);
                     (tv.scroll, tv.scroll_x) = m.table;
                     self.table = Some(tv);
@@ -1288,7 +1425,7 @@ impl Preview {
                 let k = crate::commands::display;
                 let cmd = crate::commands::display_keys(egui::Modifiers::COMMAND, egui::Key::A);
                 let cmd = cmd.strip_suffix("+A").unwrap_or("Ctrl");
-                let find = matches!(self.body, Body::Text(_)) || (matches!(self.body, Body::Tree(_)) && self.tree_text);
+                let find = matches!(self.body, Body::Text(_) | Body::Rich | Body::Table) || (matches!(self.body, Body::Tree(_)) && self.tree_text);
                 if self.scrollable() && self.inner.is_none() && self.player.is_none() {
                     let f = crate::commands::display_keys(egui::Modifiers::COMMAND, egui::Key::F);
                     if find {
@@ -1297,9 +1434,9 @@ impl Preview {
                         tf("{} / {}: desplazar   ·   {} / {}: anterior / siguiente   ·   {}: cerrar", &[&k("ArrowUp"), &k("ArrowDown"), &k("ArrowLeft"), &k("ArrowRight"), &k("Escape")])
                     }
                 } else if matches!(self.body, Body::Doc) {
-                    tf("{} / {}: página   ·   Rueda: cambiar de página   ·   {}+rueda: zoom   ·   Flechas: anterior / siguiente archivo   ·   {}: cerrar", &[&k("PageUp"), &k("PageDown"), &cmd, &k("Escape")])
+                    tf("{} / {}: página   ·   {}+G: ir a la página   ·   R: girar   ·   {}+rueda: zoom   ·   Flechas: anterior / siguiente archivo   ·   {}: cerrar", &[&k("PageUp"), &k("PageDown"), &cmd, &cmd, &k("Escape")])
                 } else if matches!(self.body, Body::Mesh) {
-                    tf("Arrastrar: girar   ·   Rueda: zoom   ·   Doble clic: restablecer   ·   Flechas: anterior / siguiente   ·   {}: cerrar", &[&k("Escape")])
+                    tf("Arrastrar: girar   ·   Mayús o botón derecho: desplazar   ·   Rueda: zoom   ·   P: perspectiva   ·   Doble clic: restablecer   ·   {}: cerrar", &[&k("Escape")])
                 } else if self.can_play() {
                     tf(
                         "{}: pausa / reanudar   ·   {} / {}: saltar 5 s   ·   {} / {}: anterior / siguiente   ·   {}: abrir fuera   ·   {}: cerrar",
@@ -1401,7 +1538,7 @@ impl Preview {
 
     fn open_entry(&mut self, ctx: &egui::Context, name: String) {
         let (tx, rx) = std::sync::mpsc::channel();
-        let (src, ctx2, n) = (self.path.clone(), ctx.clone(), name.clone());
+        let (src, ctx2, n) = (self.path.clone(), crate::vfs::bg(ctx), name.clone());
         let stamp = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let dir = dirs::cache_dir().unwrap_or_else(crate::vfs::temp_dir).join("filebrowser").join(format!("inner-{}-{stamp}", crate::vfs::pid()));
         if let Some(old) = self.tmp.replace(dir.clone()) {
@@ -1419,12 +1556,14 @@ impl Preview {
 
     /// ¿Está escribiendo en el cuadro de búsqueda del documento?
     pub fn typing(&self) -> bool {
-        self.find_open
+        self.find_open || self.goto_text.is_some() || self.doc.as_ref().is_some_and(|d| d.need_password.is_some())
     }
 
-    /// ¿Hay texto seleccionado en el visor de texto? (Ctrl+C copia eso y no los archivos)
+    /// ¿Hay texto seleccionado en el visor de texto o en un documento paginado (PDF, Office)?
+    /// (Ctrl+C copia eso y no los archivos)
     pub fn has_text_sel(&self) -> bool {
-        self.txt.sel.is_some_and(|(a, b)| a != b)
+        self.txt.sel.is_some_and(|(a, b)| a != b) || self.sel.as_ref().is_some_and(|s| s.a != s.b) || self.inner.as_ref().is_some_and(|i| i.0.has_text_sel()) || (matches!(self.body, Body::Rich) && self.rich.as_ref().is_some_and(|r| r.has_sel()))
+            || (matches!(self.body, Body::Table) && self.table.as_ref().is_some_and(|tv| tv.cell.is_some()))
     }
 
     /// Esc dentro de la búsqueda la cierra; `false` si no estaba abierta.
@@ -1435,6 +1574,12 @@ impl Preview {
         self.find_open = false;
         self.hit_jump = false;
         self.txt.hits.clear();
+        if let Some(r) = &mut self.rich {
+            r.clear_search();
+        }
+        if let Some(tv) = &mut self.table {
+            tv.set_filter("");
+        }
         if let Some(d) = &mut self.doc {
             d.close_find();
         }
@@ -1446,7 +1591,7 @@ impl Preview {
         if self.show_meta && !self.meta_started {
             self.meta_started = true;
             let (tx, rx) = std::sync::mpsc::channel();
-            let (path, kind, size, ctx2) = (self.path.clone(), self.kind, self.size, ctx.clone());
+            let (path, kind, size, ctx2) = (self.path.clone(), self.kind, self.size, crate::vfs::bg(ctx));
             crate::thumbs::spawn_decoder("metadatos", move || {
                 let _ = tx.send(crate::thumbs::guarded(|| crate::meta::collect(&path, kind, size)).unwrap_or_default());
                 ctx2.request_repaint();
@@ -1521,7 +1666,7 @@ impl Preview {
         let nudge = std::mem::take(&mut self.nudge);
         let click = clicked.then_some(pointer).flatten();
         // búsqueda en el texto plano (Ctrl+F); el cuadro se dibuja encima al final
-        let text_find = matches!(self.body, Body::Text(_)) || (matches!(self.body, Body::Tree(_)) && self.tree_text);
+        let text_find = matches!(self.body, Body::Text(_) | Body::Rich | Body::Table) || (matches!(self.body, Body::Tree(_)) && self.tree_text);
         if text_find && keys && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
             self.find_open = true;
         }
@@ -1532,7 +1677,18 @@ impl Preview {
                     self.txt.search(td, &self.find_text);
                 }
             }
-            if step != 0 {
+            if let (Body::Table, Some(tv)) = (&self.body, &mut self.table) {
+                if changed {
+                    tv.set_filter(&self.find_text);
+                }
+            } else if let (Body::Rich, Some(r)) = (&self.body, &mut self.rich) {
+                if changed {
+                    r.search(&self.find_text);
+                }
+                if step != 0 {
+                    r.step_hit(step);
+                }
+            } else if step != 0 {
                 self.txt.step_hit(step);
             }
         }
@@ -1540,9 +1696,23 @@ impl Preview {
         if let Some((id, sz)) = vt {
             self.draw_zoomable(ctx, &cp, content, id, sz, in_content);
         } else {
+        // animación: el fotograma siguiente cuando le toque
+        if let (Some((imgs, delays, k, next, tex)), Body::Image(_)) = (&mut self.anim, &self.body) {
+            let now = web_time::Instant::now();
+            if now >= *next {
+                *k = (*k + 1) % imgs.len();
+                tex.set(imgs[*k].clone(), egui::TextureOptions::LINEAR);
+                // muy atrasado (la ventana estuvo oculta): se sigue desde ahora
+                *next = (*next).max(now - std::time::Duration::from_millis(200)) + std::time::Duration::from_millis(delays[*k] as u64);
+            }
+            ctx.request_repaint_after(next.saturating_duration_since(now));
+        }
         match &self.body {
             Body::Image(tex) => {
                 let sz = tex.size_vec2();
+                // la muestra de una fuente viene en blanco sobre transparente: con el color del texto
+                let font = self.path.extension().and_then(|e| e.to_str()).is_some_and(crate::fontview::is_font_ext);
+                self.tint = if font { pal.text } else { Color32::WHITE };
                 self.draw_zoomable(ctx, &cp, content, tex.id(), sz, in_content);
             }
             Body::Loading => {
@@ -1697,10 +1867,18 @@ impl Preview {
         }
         if text_find && self.find_open {
             let area = if matches!(self.body, Body::Tree(_)) { Rect::from_min_max(pos2(content.left(), content.top() + 44.0), content.max) } else { content };
-            let info = (self.txt.cur, self.txt.hits.len(), true);
+            let rich = matches!(self.body, Body::Rich);
+            let info = match (&self.rich, rich) {
+                (Some(r), true) => r.hit_info(),
+                _ if matches!(self.body, Body::Table) => self.table.as_ref().map(|tv| tv.filter_info()).unwrap_or((0, 0, true)),
+                _ => (self.txt.cur, self.txt.hits.len(), true),
+            };
             let step = self.draw_find_bar(ctx, &cp, area, pal, click, info);
             if step != 0 {
-                self.txt.step_hit(step);
+                match (&mut self.rich, rich) {
+                    (Some(r), true) => r.step_hit(step),
+                    _ => self.txt.step_hit(step),
+                }
             }
         }
         if let Some(n) = self.entry_pick.take() {
@@ -1708,9 +1886,15 @@ impl Preview {
         }
         if matches!(self.kind, Kind::Video | Kind::Audio) {
             self.video_controls(ctx, p, content, pal, pointer, clicked);
+        } else {
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.web_media = None;
+            }
         }
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(unreachable_code))]
     fn video_controls(
         &mut self,
         ctx: &egui::Context,
@@ -1721,6 +1905,20 @@ impl Preview {
         clicked: bool,
     ) {
         let audio = self.kind == Kind::Audio;
+        // web: el reproductor del navegador, abajo (audio) o sobre toda la vista (vídeo)
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (p, pal, pointer, clicked);
+            if self.web_media.as_ref().is_none_or(|m| m.path != self.path) {
+                self.web_media = crate::webmedia::WebMedia::new(&self.path, !audio);
+            }
+            if let Some(m) = &self.web_media {
+                let r = if audio { Rect::from_min_max(pos2(content.left() + 12.0, content.bottom() - 62.0), pos2(content.right() - 12.0, content.bottom() - 12.0)) } else { content.shrink(4.0) };
+                m.place(ctx, r);
+            }
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if !self.can_play() {
             let msg = if audio { t("La reproducción de audio no está disponible en esta plataforma") } else { t("Para reproducir vídeo hace falta ffmpeg") };
             p.text(pos2(content.center().x, content.bottom() - 30.0), Align2::CENTER_CENTER, msg, FontId::proportional(12.5), pal.subtle);
@@ -1784,7 +1982,37 @@ impl Preview {
             FontId::monospace(12.5),
             Color32::WHITE,
         );
-        let sb = Rect::from_min_max(pos2(tw.right() + 16.0, bar.center().y - 3.0), pos2(bar.right() - 18.0, bar.center().y + 3.0));
+        // volumen: clic silencia / devuelve el sonido; la rueda encima lo sube o baja
+        let vol_now = if audio { self.audio.as_ref().map(|a| a.volume()).unwrap_or(1.0) } else { self.player.as_ref().map(|pl| pl.volume as f32 / 100.0).unwrap_or(1.0) };
+        let vb = Rect::from_center_size(pos2(bar.right() - 24.0, bar.center().y), vec2(30.0, 30.0));
+        let over_v = pointer.is_some_and(|q| vb.contains(q));
+        let glyph = if vol_now <= 0.0 { "🔇" } else if vol_now < 0.5 { "🔉" } else { "🔊" };
+        p.text(vb.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(15.0), Color32::WHITE);
+        let mut new_vol = None;
+        if hit(vb) {
+            new_vol = Some(if vol_now > 0.0 { 0.0 } else { 1.0 });
+        } else if over_v {
+            let dy: f32 = ctx.input(|i| i.events.iter().map(|e| if let egui::Event::MouseWheel { delta, .. } = e { delta.y } else { 0.0 }).sum());
+            if dy != 0.0 {
+                new_vol = Some((vol_now + dy.signum() * 0.1).clamp(0.0, 1.0));
+            }
+        }
+        if over_v {
+            p.text(vb.center_top() + vec2(0.0, -12.0), Align2::CENTER_BOTTOM, format!("{:.0}%", vol_now * 100.0), FontId::proportional(11.0), Color32::WHITE);
+        }
+        if let Some(v) = new_vol {
+            let path = self.path.clone();
+            if audio {
+                self.audio.get_or_insert_with(|| crate::audio::AudioPlayer::new(ctx, &path)).set_volume(v);
+            } else {
+                self.player.get_or_insert_with(|| crate::video::Player::new(ctx, &path)).set_volume((v * 100.0).round() as u8);
+            }
+        }
+        // sin ffplay el vídeo va mudo: que se sepa
+        if let Some(n) = self.player.as_ref().filter(|_| !audio).and_then(|pl| pl.note()) {
+            p.text(pos2(bar.left() + 8.0, bar.top() - 10.0), Align2::LEFT_BOTTOM, n, FontId::proportional(11.5), pal.subtle);
+        }
+        let sb = Rect::from_min_max(pos2(tw.right() + 16.0, bar.center().y - 3.0), pos2(bar.right() - 48.0, bar.center().y + 3.0));
         if sb.width() > 20.0 {
             p.rect_filled(sb, 3.0, Color32::from_white_alpha(60));
             let f = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
@@ -1824,21 +2052,31 @@ impl Preview {
     fn draw_mesh(&mut self, ctx: &egui::Context, p: &egui::Painter, area: Rect, pal: &Pal, hot: bool) {
         let dark = pal.bg.r() < 128;
         let Some(mv) = &mut self.mesh else { return };
-        let (dy, drag, dbl, down) = ctx.input(|i| {
+        let (dy, drag, dbl, down, pan_drag, toggle_p) = ctx.input(|i| {
             (
                 i.smooth_scroll_delta.y,
                 i.pointer.delta(),
                 i.pointer.button_double_clicked(egui::PointerButton::Primary),
                 i.pointer.primary_down() && !edge_start(i),
+                // desplazar: botón derecho o central, o Mayús con el principal
+                i.pointer.secondary_down() || i.pointer.middle_down() || (i.pointer.primary_down() && i.modifiers.shift),
+                i.key_pressed(egui::Key::P) && !i.modifiers.any(),
             )
         });
         let pinch = ctx.input(|i| i.zoom_delta());
         let mut moving = false;
         if hot {
-            if down && (drag.x != 0.0 || drag.y != 0.0) {
+            let side = area.width().min(area.height()).max(1.0);
+            if pan_drag && (drag.x != 0.0 || drag.y != 0.0) {
+                mv.pan = [(mv.pan[0] + drag.x / side).clamp(-2.0, 2.0), (mv.pan[1] - drag.y / side).clamp(-2.0, 2.0)];
+                moving = true;
+            } else if down && (drag.x != 0.0 || drag.y != 0.0) {
                 mv.yaw += drag.x * 0.01;
                 mv.pitch = (mv.pitch + drag.y * 0.01).clamp(-1.55, 1.55);
                 moving = true;
+            }
+            if toggle_p {
+                mv.persp = !mv.persp;
             }
             if dy != 0.0 {
                 mv.zoom = (mv.zoom * (dy * 0.0015).exp()).clamp(0.2, 20.0);
@@ -1850,6 +2088,7 @@ impl Preview {
                 mv.yaw = -0.6;
                 mv.pitch = 0.5;
                 mv.zoom = 1.0;
+                mv.pan = [0.0, 0.0];
             }
         }
         mv.dragging = moving || (hot && down && mv.dragging);
@@ -1857,7 +2096,12 @@ impl Preview {
             // GPU: fondo y luego la malla en un callback de OpenGL
             p.rect_filled(area, CornerRadius::same(10), pal.bg);
             let base = if dark { [150.0 / 255.0, 185.0 / 255.0, 1.0] } else { [70.0 / 255.0, 110.0 / 255.0, 220.0 / 255.0] };
-            let cam = crate::gpu3d::Cam { yaw: mv.yaw, pitch: mv.pitch, zoom: mv.zoom, base };
+            let anim = mv.mesh.animated();
+            let time = if anim { ctx.input(|i| i.time) as f32 } else { 0.0 };
+            let cam = crate::gpu3d::Cam { yaw: mv.yaw, pitch: mv.pitch, zoom: mv.zoom, base, pan: mv.pan, persp: mv.persp, time };
+            if anim {
+                ctx.request_repaint();
+            }
             p.add(crate::gpu3d::callback(area, mv.mesh.clone(), mv.gpu.clone(), cam));
             if crate::gpu3d::pending(&mv.gpu) {
                 ctx.request_repaint(); // si la GPU falla en la primera pasada se pasa al software
@@ -1875,7 +2119,9 @@ impl Preview {
         let div = if full { 1.0 } else { 2.0 };
         let rw = ((area.width() / div) as usize).clamp(64, 900);
         let rh = (((area.height() / div) * rw as f32 / (area.width() / div).max(1.0)) as usize).clamp(64, 900);
-        let key: MeshKey = (rw, rh, (mv.yaw * 1000.0) as i32, (mv.pitch * 1000.0) as i32, (mv.zoom * 1000.0) as i32, dark, full);
+        // animación: unos 15 dibujos por segundo (el fotograma entra en la clave)
+        let anim_t = mv.mesh.animated().then(|| (ctx.input(|i| i.time) * 15.0).floor() / 15.0);
+        let key: MeshKey = (rw, rh, (mv.yaw * 1000.0) as i32, (mv.pitch * 1000.0) as i32, (mv.zoom * 1000.0) as i32, dark, full, ((mv.pan[0] * 1000.0) as i32, (mv.pan[1] * 1000.0) as i32), mv.persp, anim_t.map(|t| (t * 15.0) as i64).unwrap_or(-1));
         // ¿ha terminado el dibujo en curso?
         let mut done = None;
         if let Some((k, rx)) = &mv.job {
@@ -1897,10 +2143,12 @@ impl Preview {
         if mv.key != Some(key) && mv.job.is_none() {
             let (bg, base) = if dark { ([pal.bg.r(), pal.bg.g(), pal.bg.b()], [150, 185, 255]) } else { ([pal.bg.r(), pal.bg.g(), pal.bg.b()], [70, 110, 220]) };
             let (tx, rx) = std::sync::mpsc::channel();
-            let (mesh, ctx2, yaw, pitch, zoom) = (mv.mesh.clone(), ctx.clone(), mv.yaw, mv.pitch, mv.zoom);
+            let (mesh, ctx2, yaw, pitch, zoom, pan, persp) = (mv.mesh.clone(), crate::vfs::bg(ctx), mv.yaw, mv.pitch, mv.zoom, mv.pan, mv.persp);
             crate::thumbs::spawn_decoder("modelo 3D", move || {
                 // si el dibujo falla se manda el fondo liso: así no se vuelve a pedir en cada fotograma
-                let img = crate::thumbs::guarded(|| crate::mesh3d::render(&mesh, yaw, pitch, zoom, rw, rh, bg, base, full))
+                let posed = anim_t.and_then(|t| crate::thumbs::guarded(|| mesh.posed(t as f32)).flatten());
+                let mesh = posed.map(std::sync::Arc::new).unwrap_or(mesh);
+                let img = crate::thumbs::guarded(|| crate::mesh3d::render(&mesh, yaw, pitch, zoom, pan, persp, rw, rh, bg, base, full))
                     .unwrap_or_else(|| [bg[0], bg[1], bg[2], 255].repeat(rw * rh));
                 let _ = tx.send(img);
                 ctx2.request_repaint();
@@ -1909,6 +2157,8 @@ impl Preview {
         }
         if mv.job.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        } else if anim_t.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(66));
         }
         if let Some(t) = &mv.tex {
             let shape = egui::epaint::RectShape::filled(area, CornerRadius::same(10), Color32::WHITE)
@@ -1927,25 +2177,106 @@ impl Preview {
     }
 
     /// Teclado del cuadro de búsqueda abierto: (texto cambiado, salto ±1 con Intro / Mayús+Intro).
+    /// Edición con cursor: escribir y pegar donde está, Retroceso / Supr, flechas, Inicio / Fin
+    /// y Ctrl+A (lo siguiente que se escriba o borre sustituye todo el texto).
     fn find_keys(&mut self, ctx: &egui::Context) -> (bool, isize) {
-        let (txt, back, enter, shift) = ctx.input_mut(|i| {
-            let mut t = String::new();
+        use egui::{Key, Modifiers};
+        let n = self.find_text.chars().count();
+        self.find_cur = self.find_cur.min(n);
+        let mut ins = String::new();
+        let (mut back, mut del, mut left, mut right, mut home, mut end, mut all, mut enter, mut shift, mut word) = (false, false, false, false, false, false, false, false, false, false);
+        ctx.input_mut(|i| {
             for e in &i.events {
-                if let egui::Event::Text(s) = e {
-                    t.push_str(s);
+                match e {
+                    egui::Event::Text(t) | egui::Event::Paste(t) => ins.push_str(t),
+                    egui::Event::Ime(egui::ImeEvent::Commit(t)) => ins.push_str(t),
+                    _ => {}
                 }
             }
-            let shift = i.modifiers.shift;
-            (t, i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace), i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) || i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter), shift)
+            shift = i.modifiers.shift;
+            word = i.modifiers.command;
+            back = i.consume_key(Modifiers::NONE, Key::Backspace) || i.consume_key(Modifiers::COMMAND, Key::Backspace);
+            del = i.consume_key(Modifiers::NONE, Key::Delete);
+            left = i.consume_key(Modifiers::NONE, Key::ArrowLeft) || i.consume_key(Modifiers::COMMAND, Key::ArrowLeft);
+            right = i.consume_key(Modifiers::NONE, Key::ArrowRight) || i.consume_key(Modifiers::COMMAND, Key::ArrowRight);
+            home = i.consume_key(Modifiers::NONE, Key::Home);
+            end = i.consume_key(Modifiers::NONE, Key::End);
+            all = i.consume_key(Modifiers::COMMAND, Key::A);
+            enter = i.consume_key(Modifiers::NONE, Key::Enter) || i.consume_key(Modifiers::SHIFT, Key::Enter);
         });
+        let ins = ins.replace(['\n', '\r'], "");
+        let byte = |s: &str, c: usize| s.char_indices().nth(c).map(|(b, _)| b).unwrap_or(s.len());
         let mut changed = false;
-        if !txt.is_empty() {
-            self.find_text.push_str(&txt.replace(['\n', '\r'], ""));
+        if all {
+            self.find_all = true;
+            self.find_cur = n;
+        }
+        // con todo seleccionado, escribir o borrar sustituye el texto
+        if self.find_all && (!ins.is_empty() || back || del) {
+            self.find_text.clear();
+            self.find_cur = 0;
+            self.find_all = false;
+            changed = true;
+            back = false;
+            del = false;
+        }
+        if left || right || home || end {
+            self.find_all = false;
+        }
+        if !ins.is_empty() {
+            let at = byte(&self.find_text, self.find_cur);
+            self.find_text.insert_str(at, &ins);
+            self.find_cur += ins.chars().count();
             changed = true;
         }
-        if back && self.find_text.pop().is_some() {
+        // Ctrl con Retroceso / flechas: palabra entera
+        let chars: Vec<char> = self.find_text.chars().collect();
+        let word_left = |c: usize| {
+            let mut c = c;
+            while c > 0 && chars[c - 1].is_whitespace() {
+                c -= 1;
+            }
+            while c > 0 && !chars[c - 1].is_whitespace() {
+                c -= 1;
+            }
+            c
+        };
+        let word_right = |c: usize| {
+            let mut c = c;
+            while c < chars.len() && chars[c].is_whitespace() {
+                c += 1;
+            }
+            while c < chars.len() && !chars[c].is_whitespace() {
+                c += 1;
+            }
+            c
+        };
+        if back && self.find_cur > 0 {
+            let from = if word { word_left(self.find_cur) } else { self.find_cur - 1 };
+            let (a, b) = (byte(&self.find_text, from), byte(&self.find_text, self.find_cur));
+            self.find_text.replace_range(a..b, "");
+            self.find_cur = from;
+            changed = true;
+        } else if del && self.find_cur < chars.len() {
+            let a = byte(&self.find_text, self.find_cur);
+            let b = byte(&self.find_text, self.find_cur + 1);
+            self.find_text.replace_range(a..b, "");
             changed = true;
         }
+        let len = self.find_text.chars().count();
+        if left {
+            self.find_cur = if word { word_left(self.find_cur.min(chars.len())) } else { self.find_cur.saturating_sub(1) };
+        }
+        if right {
+            self.find_cur = if word { word_right(self.find_cur.min(chars.len())) } else { (self.find_cur + 1).min(len) };
+        }
+        if home {
+            self.find_cur = 0;
+        }
+        if end {
+            self.find_cur = len;
+        }
+        self.find_cur = self.find_cur.min(len);
         (changed, if enter { if shift { -1 } else { 1 } } else { 0 })
     }
 
@@ -1967,9 +2298,28 @@ impl Preview {
             p.text(area.center(), Align2::CENTER_CENTER, t("Cargando documento…"), FontId::proportional(14.0), pal.subtle);
             return;
         }
+        // tira de miniaturas a la izquierda: la página se dibuja en lo que queda
+        let full = area;
+        let strip = (self.doc_strip && self.doc.as_ref().is_some_and(|d| d.count > 1 && d.need_password.is_none())).then(|| Rect::from_min_max(full.min, pos2(full.left() + 108.0, full.bottom())));
+        let area = match strip {
+            Some(s) => Rect::from_min_max(pos2(s.right() + 4.0, full.top()), full.max),
+            None => full,
+        };
         // Ctrl+F abre la búsqueda; mientras está abierta el teclado es suyo
         if keys && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
             self.find_open = true;
+        }
+        // Ctrl+G: ir a una página por su número
+        if keys && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::G)) {
+            self.goto_text = Some(String::new());
+        }
+        // R / Mayús+R: girar la página (para escaneos y planos apaisados)
+        if keys && !self.find_open && self.goto_text.is_none() {
+            let (cw, ccw) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, egui::Key::R), i.consume_key(egui::Modifiers::SHIFT, egui::Key::R)));
+            if cw || ccw {
+                self.doc_rot = (self.doc_rot + if cw { 1 } else { 3 }) % 4;
+                self.pan = vec2(0.0, 0.0);
+            }
         }
         let (mut find_changed, mut hit_step) = (false, 0isize);
         if self.find_open && keys {
@@ -2044,7 +2394,8 @@ impl Preview {
         if let Some((id, sz)) = tex.filter(|_| error.is_none()) {
             page_rect = Some(self.draw_zoomable(ctx, p, area, id, sz, hot));
         }
-        self.doc_rect = page_rect.filter(|_| shown == Some(page));
+        // girada, la capa de texto (selección, resaltado) no coincidiría con la página
+        self.doc_rect = page_rect.filter(|_| shown == Some(page) && self.doc_rot == 0);
         // la coincidencia actual, dentro de la vista aunque la página esté ampliada
         if self.hit_jump {
             let hit = self.doc.as_ref().and_then(|d| d.find.as_ref()).and_then(|f| f.hits.get(f.cur).copied());
@@ -2063,18 +2414,121 @@ impl Preview {
         }
         if let Some(e) = error {
             p.text(area.center(), Align2::CENTER_CENTER, e, FontId::proportional(15.0), pal.subtle);
+            // PDF protegido: se pide la contraseña aquí mismo y se vuelve a abrir con ella
+            if self.doc.as_ref().is_some_and(|d| d.need_password.is_some()) {
+                let mut submit = false;
+                egui::Area::new(egui::Id::new(("doc_pw", &self.path)))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(area.center() + vec2(-140.0, 20.0))
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            let r = ui.add(egui::TextEdit::singleline(&mut self.doc_pw).password(true).hint_text(t("Contraseña")).desired_width(180.0));
+                            if !r.has_focus() && self.doc_pw.is_empty() {
+                                r.request_focus();
+                            }
+                            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                submit = true;
+                            }
+                            if ui.button(t("Abrir")).clicked() {
+                                submit = true;
+                            }
+                        });
+                    });
+                if submit && !self.doc_pw.is_empty() {
+                    let pw = std::mem::take(&mut self.doc_pw);
+                    self.doc = Some(crate::docview::DocView::new_with(ctx, &self.path, Some(pw)));
+                }
+            }
         } else if tex.is_none() {
             p.text(area.center(), Align2::CENTER_CENTER, t("Cargando documento…"), FontId::proportional(14.0), pal.subtle);
+        }
+        // enlaces de la página: mano al pasar por encima; un clic va a la página o abre la dirección
+        let mut link_go = None;
+        if let (Some(pr), Some(d)) = (self.doc_rect, self.doc.as_ref()) {
+            let hover = ctx.input(|i| i.pointer.hover_pos());
+            for l in &d.links {
+                let r = Rect::from_min_max(pos2(pr.left() + l.rect[0] * pr.width(), pr.top() + l.rect[1] * pr.height()), pos2(pr.left() + l.rect[2] * pr.width(), pr.top() + l.rect[3] * pr.height()));
+                if hot && hover.is_some_and(|q| r.contains(q) && area.contains(q)) {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    if let apex_view::LinkTarget::Uri(u) = &l.target {
+                        egui::Tooltip::always_open(ctx.clone(), p.layer_id(), egui::Id::new("doc_link_tip"), egui::PopupAnchor::Pointer).show(|ui| {
+                            ui.label(u.as_str());
+                        });
+                    }
+                }
+                if click.is_some_and(|q| r.contains(q) && area.contains(q)) {
+                    link_go = Some(l.target.clone());
+                }
+            }
+        }
+        match link_go {
+            Some(apex_view::LinkTarget::Page(n)) => {
+                if let Some(d) = &mut self.doc {
+                    d.goto(n);
+                }
+                self.zoom = 1.0;
+                self.pan = vec2(0.0, 0.0);
+            }
+            Some(apex_view::LinkTarget::Uri(u)) => ctx.open_url(egui::OpenUrl::new_tab(u)),
+            None => {}
         }
         if let Some(pr) = self.doc_rect {
             self.doc_text_layer(ctx, p, pr, hot, page, keys);
         }
-        if count > 1 {
-            let label = format!("{} / {}", page + 1, count);
-            let w = 150.0;
+        self.doc_tools(ctx, p, full, area, strip, pal, click, page, count);
+        // hoja de cálculo cortada a lo que se dibuja: que no parezca que no hay más
+        if self.doc.as_ref().is_some_and(|d| d.clipped) && tex.is_some() {
+            let msg = t("Vista parcial: la hoja tiene más filas o columnas de las que se muestran");
+            let g = p.layout(msg.to_string(), FontId::proportional(12.0), Color32::WHITE, (area.width() - 40.0).max(80.0));
+            let r = Rect::from_center_size(pos2(area.center().x, area.top() + 20.0), g.size() + vec2(20.0, 10.0));
+            p.rect_filled(r, CornerRadius::same(8), Color32::from_black_alpha(170));
+            p.galley(r.min + vec2(10.0, 5.0), g, Color32::WHITE);
+        }
+        // el nombre de la hoja (su pestaña) junto al número
+        let sheet_name = self.doc.as_ref().and_then(|d| d.names.get(page).cloned().flatten());
+        if count > 1 || sheet_name.is_some() {
+            let label = match &sheet_name {
+                Some(n) if count > 1 => format!("{n}  ·  {} / {}", page + 1, count),
+                Some(n) => n.clone(),
+                None => format!("{} / {}", page + 1, count),
+            };
+            let tw = p.layout_no_wrap(label.clone(), FontId::proportional(13.0), Color32::WHITE).size().x;
+            let w = (tw + 84.0).clamp(150.0, (area.width() - 20.0).max(150.0));
             let bar = Rect::from_center_size(pos2(area.center().x, area.bottom() - 22.0), vec2(w, 30.0));
             p.rect_filled(bar, CornerRadius::same(15), Color32::from_black_alpha(150));
             p.text(bar.center(), Align2::CENTER_CENTER, label, FontId::proportional(13.0), Color32::WHITE);
+            // clic en el número: ir a una página
+            if count > 1 && click.is_some_and(|q| bar.shrink2(vec2(34.0, 0.0)).contains(q)) {
+                self.goto_text = Some(String::new());
+            }
+            if let Some(mut txt) = self.goto_text.take() {
+                let (mut go, mut close) = (None, false);
+                egui::Area::new(egui::Id::new("doc_goto")).order(egui::Order::Foreground).fixed_pos(bar.left_top() + vec2(0.0, -40.0)).show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(t("Ir a la página"));
+                            let r = ui.add(egui::TextEdit::singleline(&mut txt).hint_text(format!("1–{count}")).desired_width(60.0));
+                            r.request_focus();
+                            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                close = true;
+                            } else if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                go = txt.trim().parse::<usize>().ok().filter(|&n| n >= 1);
+                                close = true;
+                            }
+                        });
+                    });
+                });
+                if let Some(n) = go {
+                    if let Some(doc) = &mut self.doc {
+                        doc.goto((n - 1).min(count.saturating_sub(1)));
+                    }
+                    self.zoom = 1.0;
+                    self.pan = vec2(0.0, 0.0);
+                }
+                if !close {
+                    self.goto_text = Some(txt);
+                }
+            }
             for (dx, glyph, d) in [(-w / 2.0 + 18.0, "‹", -1isize), (w / 2.0 - 18.0, "›", 1isize)] {
                 let r = Rect::from_center_size(pos2(bar.center().x + dx, bar.center().y), vec2(30.0, 30.0));
                 if click.map(|q| r.contains(q)).unwrap_or(false) {
@@ -2082,6 +2536,9 @@ impl Preview {
                 }
                 p.text(r.center() + vec2(0.0, -1.5), Align2::CENTER_CENTER, glyph, FontId::proportional(22.0), Color32::WHITE);
             }
+        }
+        if count <= 1 {
+            self.goto_text = None;
         }
         if nav != 0 {
             if let Some(doc) = &mut self.doc {
@@ -2106,6 +2563,156 @@ impl Preview {
         if busy || self.hit_jump || self.doc.as_ref().and_then(|d| d.find.as_ref()).map(|f| !f.done).unwrap_or(false) {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
+    }
+
+    /// Botones del documento (índice, miniaturas, imprimir), el índice abierto y la tira de miniaturas.
+    #[allow(clippy::too_many_arguments)]
+    fn doc_tools(&mut self, ctx: &egui::Context, p: &egui::Painter, full: Rect, area: Rect, strip: Option<Rect>, pal: &Pal, click: Option<Pos2>, page: usize, count: usize) {
+        let Some(doc) = self.doc.as_ref() else { return };
+        if doc.shown_error().is_some() || !doc.ready() {
+            return;
+        }
+        let has_outline = !doc.outline.is_empty();
+        let pdf = self.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        let mut buttons: Vec<(&str, u8)> = Vec::new();
+        if has_outline {
+            buttons.push((t("Índice"), 0));
+        }
+        if count > 1 {
+            buttons.push((t("Miniaturas"), 1));
+        }
+        if pdf && crate::fsys::can_print() && !crate::sftp::is_remote(&self.path) {
+            buttons.push((t("Imprimir"), 2));
+        }
+        let mut x = area.left() + 10.0;
+        let y = area.top() + 10.0;
+        let mut outline_btn = None;
+        for (label, what) in buttons {
+            let g = p.layout_no_wrap(label.to_string(), FontId::proportional(12.0), Color32::WHITE);
+            let r = Rect::from_min_size(pos2(x, y), g.size() + vec2(18.0, 10.0));
+            let on = match what {
+                0 => self.doc_outline,
+                1 => self.doc_strip,
+                _ => false,
+            };
+            p.rect_filled(r, CornerRadius::same(12), if on { pal.accent.gamma_multiply(0.85) } else { Color32::from_black_alpha(150) });
+            p.galley(r.min + vec2(9.0, 5.0), g, Color32::WHITE);
+            if what == 0 {
+                outline_btn = Some(r);
+            }
+            if click.is_some_and(|q| r.contains(q)) {
+                match what {
+                    0 => self.doc_outline = !self.doc_outline,
+                    1 => self.doc_strip = !self.doc_strip,
+                    _ => {
+                        crate::fsys::print_file(&self.path);
+                        self.doc_note = Some((t("Enviado a la impresora").to_string(), ctx.input(|i| i.time) + 2.5));
+                    }
+                }
+            }
+            x = r.right() + 6.0;
+        }
+        // aviso breve
+        if let Some((msg, until)) = self.doc_note.clone() {
+            let now = ctx.input(|i| i.time);
+            if now < until {
+                let g = p.layout_no_wrap(msg, FontId::proportional(12.5), Color32::WHITE);
+                let r = Rect::from_center_size(pos2(area.center().x, area.top() + 52.0), g.size() + vec2(20.0, 10.0));
+                p.rect_filled(r, CornerRadius::same(8), Color32::from_black_alpha(170));
+                p.galley(r.min + vec2(10.0, 5.0), g, Color32::WHITE);
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            } else {
+                self.doc_note = None;
+            }
+        }
+        // el índice: lista con sangría por nivel; un clic va a la página
+        if self.doc_outline && has_outline {
+            let at = outline_btn.map(|r| r.left_bottom() + vec2(0.0, 6.0)).unwrap_or(area.left_top());
+            let mut go = None;
+            let mut close = false;
+            let items = self.doc.as_ref().map(|d| d.outline.clone()).unwrap_or_default();
+            let max_h = (area.height() - 70.0).max(120.0);
+            egui::Area::new(egui::Id::new(("doc_outline", &self.path))).order(egui::Order::Foreground).fixed_pos(at).show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_max_width(340.0f32.min(area.width() - 20.0).max(160.0));
+                    egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
+                        for it in &items {
+                            ui.horizontal(|ui| {
+                                ui.add_space(it.level.min(8) as f32 * 14.0);
+                                let title = if it.title.is_empty() { "—".to_string() } else { it.title.clone() };
+                                let cur = it.page == Some(page);
+                                let r = ui.add_enabled_ui(it.page.is_some(), |ui| ui.selectable_label(cur, title)).inner;
+                                if r.clicked() {
+                                    go = it.page;
+                                }
+                            });
+                        }
+                    });
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close = true;
+                    }
+                });
+            });
+            if let Some(n) = go {
+                if let Some(d) = &mut self.doc {
+                    d.goto(n);
+                }
+                self.zoom = 1.0;
+                self.pan = vec2(0.0, 0.0);
+            }
+            if close {
+                self.doc_outline = false;
+            }
+        }
+        // tira de miniaturas: las que se ven se piden; un clic va a esa página
+        if let Some(sr) = strip {
+            p.rect_filled(sr, CornerRadius::same(8), pal.surface);
+            let (cell_w, cell_h) = (sr.width() - 16.0, (sr.width() - 16.0) * 1.414 + 22.0);
+            let total = count as f32 * (cell_h + 8.0) + 8.0;
+            let hover = ctx.input(|i| i.pointer.hover_pos());
+            if hover.is_some_and(|q| sr.contains(q)) {
+                let dy = ctx.input(|i| i.smooth_scroll_delta.y);
+                self.doc_strip_scroll = (self.doc_strip_scroll - dy).clamp(0.0, (total - sr.height()).max(0.0));
+            }
+            let sp = p.with_clip_rect(sr);
+            let first = (self.doc_strip_scroll / (cell_h + 8.0)) as usize;
+            let n = (sr.height() / (cell_h + 8.0)) as usize + 2;
+            let mut go = None;
+            for i in first..(first + n).min(count) {
+                let top = sr.top() + 8.0 + i as f32 * (cell_h + 8.0) - self.doc_strip_scroll;
+                let cell = Rect::from_min_size(pos2(sr.left() + 8.0, top), vec2(cell_w, cell_h));
+                if i == page {
+                    sp.rect_filled(cell.expand(3.0), CornerRadius::same(6), pal.sel);
+                }
+                let img_box = Rect::from_min_size(cell.min, vec2(cell_w, cell_h - 20.0));
+                match self.doc.as_mut().and_then(|d| d.thumb(i)) {
+                    Some(tx) => {
+                        let sz = tx.size_vec2();
+                        let s = (img_box.width() / sz.x).min(img_box.height() / sz.y);
+                        let r = Rect::from_center_size(img_box.center(), sz * s);
+                        sp.image(tx.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                        sp.rect_stroke(r, 0.0, Stroke::new(1.0, pal.border), egui::StrokeKind::Outside);
+                    }
+                    None => {
+                        sp.rect_filled(img_box.shrink(6.0), CornerRadius::same(3), pal.bg);
+                        ctx.request_repaint_after(std::time::Duration::from_millis(120));
+                    }
+                }
+                sp.text(pos2(cell.center().x, cell.bottom() - 9.0), Align2::CENTER_CENTER, i + 1, FontId::proportional(11.5), if i == page { pal.accent } else { pal.subtle });
+                if click.is_some_and(|q| cell.contains(q) && sr.contains(q)) {
+                    go = Some(i);
+                }
+            }
+            // la página actual, a la vista en la tira
+            if let Some(n) = go {
+                if let Some(d) = &mut self.doc {
+                    d.goto(n);
+                }
+                self.zoom = 1.0;
+                self.pan = vec2(0.0, 0.0);
+            }
+        }
+        let _ = full;
     }
 
     /// Coincidencias de la búsqueda, selección con el ratón y copia del texto de la página.
@@ -2200,9 +2807,27 @@ impl Preview {
         p.rect_stroke(r, CornerRadius::same(10), Stroke::new(1.0, pal.accent), egui::StrokeKind::Inside);
         let blink = (ctx.input(|i| i.time) * 2.0) as i64 % 2 == 0;
         let hint = if self.doc.is_some() { t("Buscar en el documento") } else { t("Buscar") };
-        let shown = if self.find_text.is_empty() { hint.to_string() } else { format!("{}{}", self.find_text, if blink { "|" } else { "" }) };
-        let col = if self.find_text.is_empty() { pal.subtle } else { pal.text };
-        p.with_clip_rect(Rect::from_min_max(r.min, pos2(r.right() - 130.0, r.bottom()))).text(pos2(r.left() + 12.0, r.center().y), Align2::LEFT_CENTER, shown, FontId::proportional(14.0), col);
+        let clip = p.with_clip_rect(Rect::from_min_max(r.min, pos2(r.right() - 130.0, r.bottom())));
+        let font = FontId::proportional(14.0);
+        if self.find_text.is_empty() {
+            clip.text(pos2(r.left() + 12.0, r.center().y), Align2::LEFT_CENTER, hint, font.clone(), pal.subtle);
+        } else {
+            let g = p.layout_no_wrap(self.find_text.clone(), font.clone(), pal.text);
+            let pre: String = self.find_text.chars().take(self.find_cur).collect();
+            let cx = p.layout_no_wrap(pre, font.clone(), pal.text).size().x;
+            // el texto se desplaza para que el cursor quede siempre a la vista
+            let room = (r.width() - 150.0).max(20.0);
+            let off = (cx - room).max(0.0);
+            let at = pos2(r.left() + 12.0 - off, r.center().y - g.size().y / 2.0);
+            if self.find_all {
+                clip.rect_filled(Rect::from_min_size(at, g.size()), CornerRadius::same(2), pal.accent.gamma_multiply(0.35));
+            }
+            clip.galley(at, g, pal.text);
+            if blink && !self.find_all {
+                let x = at.x + cx;
+                clip.line_segment([pos2(x, r.center().y - 8.0), pos2(x, r.center().y + 8.0)], Stroke::new(1.5, pal.text));
+            }
+        }
         let (cur, total, done) = info;
         let info = if self.find_text.is_empty() { String::new() } else if total == 0 { if done { t("Sin resultados").to_string() } else { "…".into() } } else { format!("{} / {}{}", cur + 1, total, if done { "" } else { "+" }) };
         p.text(pos2(r.right() - 108.0, r.center().y), Align2::RIGHT_CENTER, info, FontId::proportional(12.0), pal.subtle);
@@ -2254,6 +2879,9 @@ impl Preview {
             }
         }
         let avail = area.shrink(8.0);
+        // página girada (sólo documentos): se ajusta con los lados cambiados
+        let rot = if self.doc.is_some() { self.doc_rot % 4 } else { 0 };
+        let sz = if rot % 2 == 1 { vec2(sz.y, sz.x) } else { sz };
         let fit = (avail.width() / sz.x).min(avail.height() / sz.y).min(f32::MAX);
         // Las miniaturas pequeñas se amplían hasta llenar; las imágenes grandes se ajustan.
         let scale = fit * self.zoom;
@@ -2263,9 +2891,21 @@ impl Preview {
         self.pan_lim = lim;
         self.pan = vec2(self.pan.x.clamp(-lim.x, lim.x), self.pan.y.clamp(-lim.y, lim.y));
         let rect = Rect::from_center_size(area.center() + self.pan, size);
-        let shape = egui::epaint::RectShape::filled(rect, CornerRadius::same(8), Color32::WHITE)
-            .with_texture(tex, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
-        p.add(shape);
+        if rot == 0 {
+            let shape = egui::epaint::RectShape::filled(rect, CornerRadius::same(8), std::mem::replace(&mut self.tint, Color32::WHITE))
+                .with_texture(tex, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
+            p.add(shape);
+        } else {
+            // las esquinas de la textura, giradas: cada vértice toma la de un cuarto de vuelta antes
+            let uv = [pos2(0.0, 0.0), pos2(1.0, 0.0), pos2(1.0, 1.0), pos2(0.0, 1.0)];
+            let corners = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()];
+            let mut mesh = egui::Mesh::with_texture(tex);
+            for (k, c) in corners.iter().enumerate() {
+                mesh.vertices.push(egui::epaint::Vertex { pos: *c, uv: uv[(k + 4 - rot as usize) % 4], color: Color32::WHITE });
+            }
+            mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+            p.add(egui::Shape::mesh(mesh));
+        }
         rect
     }
 }

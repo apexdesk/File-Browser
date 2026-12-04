@@ -24,7 +24,7 @@ impl App {
         let done = op.done.load(Ordering::Relaxed).min(total);
         let label = crate::thumbs::lock(&op.label).clone();
         let scanning = label == t("Calculando…");
-        let bytes = matches!(self.op_meta, OpMeta::Copy { .. } | OpMeta::Replace { .. } | OpMeta::MoveBack { .. } | OpMeta::Generated);
+        let bytes = matches!(self.op_meta, OpMeta::Copy { .. } | OpMeta::Replace { .. } | OpMeta::MoveBack { .. } | OpMeta::Generated) && !op.by_count.load(Ordering::Relaxed);
         let detail = if scanning {
             String::new()
         } else if bytes {
@@ -135,7 +135,7 @@ impl App {
             return; // las operaciones rápidas no necesitan panel
         }
         let pal = self.pal;
-        let bytes = matches!(self.op_meta, OpMeta::Copy { .. } | OpMeta::Replace { .. } | OpMeta::MoveBack { .. } | OpMeta::Generated);
+        let bytes = matches!(self.op_meta, OpMeta::Copy { .. } | OpMeta::Replace { .. } | OpMeta::MoveBack { .. } | OpMeta::Generated) && !op.by_count.load(Ordering::Relaxed);
         let title = match self.op_meta {
             OpMeta::Copy { mv: false, .. } | OpMeta::Replace { mv: false, .. } => t("Copiando"),
             OpMeta::Copy { mv: true, .. } | OpMeta::Replace { mv: true, .. } | OpMeta::MoveBack { .. } => t("Moviendo"),
@@ -223,12 +223,13 @@ impl App {
         }
         // cerrar con tareas en curso: se pide confirmación
         // (también vaciar o restaurar la papelera, que va en su propio hilo)
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quit_ok && (self.op.is_some() || !self.queue.is_empty() || self.trash_job.is_some()) {
+        let io_jobs = self.io_jobs.load(Ordering::Acquire);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit_ok && (self.op.is_some() || !self.queue.is_empty() || self.trash_job.is_some() || io_jobs > 0) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.quit_ask = true;
         }
         if self.quit_ask {
-            let n = (self.queue.len() + self.op.is_some() as usize + self.trash_job.is_some() as usize).max(1);
+            let n = (self.queue.len() + self.op.is_some() as usize + self.trash_job.is_some() as usize + io_jobs).max(1);
             let mut decision: Option<bool> = None;
             theme::modal_card(
                 ctx,
@@ -255,6 +256,20 @@ impl App {
                 Some(true) => {
                     self.quit_ask = false;
                     self.quit_ok = true;
+                    // se cancela lo que está en marcha y se le deja un momento para retirar lo que dejó
+                    // a medias (temporales de «Reemplazar», copias incompletas) antes de salir
+                    self.queue.clear();
+                    if let Some(op) = &self.op {
+                        op.cancel.store(true, Ordering::Release);
+                    }
+                    let until = Instant::now() + std::time::Duration::from_secs(5);
+                    while Instant::now() < until {
+                        let op_done = self.op.as_ref().is_none_or(|o| o.finished.load(Ordering::Acquire));
+                        if op_done && self.io_jobs.load(Ordering::Acquire) == 0 {
+                            break;
+                        }
+                        crate::vfs::thread::sleep(std::time::Duration::from_millis(20));
+                    }
                     self.save_cfg();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -304,12 +319,27 @@ impl App {
                                 row(ui, t("Permisos"), d.mode.clone());
                             }
                         });
+                        // Windows: los permisos NTFS (ACL) y la pestaña «Seguridad» del sistema para cambiarlos
+                        let acl = crate::thumbs::lock(&d.acl).clone();
+                        if let Some(acl) = acl {
+                            ui.add_space(6.0);
+                            egui::CollapsingHeader::new(t("Permisos NTFS (ACL)")).id_salt("props_acl").show(ui, |ui| {
+                                egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                                    ui.add(egui::Label::new(egui::RichText::new(acl).monospace().size(11.5)).wrap());
+                                });
+                                if ui.button(t("Cambiar permisos avanzados…")).clicked() {
+                                    if let Some(p) = d.paths.first() {
+                                        crate::tools::open_security_tab(p);
+                                    }
+                                }
+                            });
+                        }
                         ui.add_space(8.0);
                         ui.separator();
                         theme::section(ui, &pal, t("Editar"));
-                        // la copia de un servidor SFTP no se puede cambiar: el servidor no se enteraría
+                        // los permisos y fechas de un servidor SFTP no se cambian desde aquí (se cambiaría la copia)
                         if d.paths.iter().any(|p| crate::sftp::is_remote(p)) {
-                            ui.label(egui::RichText::new(t("Los servidores SFTP son de sólo lectura")).color(pal.subtle));
+                            ui.label(egui::RichText::new(t("Esto no se puede hacer en un servidor SFTP")).color(pal.subtle));
                             ui.disable();
                         }
                         egui::Grid::new("props_edit").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
@@ -512,6 +542,10 @@ impl App {
                             move || {
                                 // create_new: si aparece un archivo con ese nombre entre medias, no se vacía
                                 let mut p = fsys::unique_path(&cwd, &n);
+                                if crate::sftp::is_remote(&cwd) {
+                                    let name = p.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or(n);
+                                    return crate::sftp::make_file(&cwd, &name).map_err(std::io::Error::other);
+                                }
                                 for _ in 0..8 {
                                     match crate::vfs::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
                                         Ok(_) => return Ok(p),
@@ -643,7 +677,7 @@ impl App {
                     }
                     egui::Grid::new("batch").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                         ui.label(t("Plantilla"));
-                        ui.add(egui::TextEdit::singleline(&mut d.template).hint_text("{nombre} {n:3} {fecha} {padre}").desired_width(fw));
+                        ui.add(egui::TextEdit::singleline(&mut d.template).hint_text(t("{nombre} {n:3} {fecha} {padre}")).desired_width(fw));
                         ui.end_row();
                         ui.label(t("Buscar"));
                         ui.add(egui::TextEdit::singleline(&mut d.find).desired_width(fw));
@@ -697,7 +731,7 @@ impl App {
                 if !open {
                     act = 2;
                 }
-                if act == 1 && self.remote_ro(&d.dir.clone()) {
+                if act == 1 && self.remote_ro_with(&d.dir.clone(), true) {
                     act = 2;
                 }
                 if act == 1 {
@@ -774,7 +808,7 @@ impl App {
                                 };
                                 ui.label(egui::RichText::new(txt).size(12.0).color(pal.subtle));
                                 if ui.small_button(t("Reindexar")).clicked() {
-                                    index::rebuild(tools::all_roots(), ctx.clone());
+                                    index::rebuild(tools::all_roots(), crate::vfs::bg(ctx));
                                 }
                             });
                         }
@@ -865,7 +899,7 @@ impl App {
                 keep = self.open_with_dialog(ctx, d);
             }
             Dlg::Compress(d) => {
-                let valid = !d.name.trim().is_empty() && (!d.protect || (!d.pw.is_empty() && d.pw == d.pw2));
+                let valid = compress_name_ok(&d.name, d.fmt.ext()) && (!d.protect || (!d.pw.is_empty() && d.pw == d.pw2));
                 let buttons = theme::DialogButtons::new(t("Cancelar"), t("Comprimir")).primary_enabled(valid);
                 // pie fijo fuera de la zona con desplazamiento: con «Proteger con contraseña» los botones siguen
                 // a la vista aunque la ventana mida 640×420
@@ -917,7 +951,7 @@ impl App {
                         ui.add(egui::Label::new(egui::RichText::new(t("Cifrado AES-256. Otros programas también lo abren.")).size(12.0).color(pal.subtle)).wrap());
                     }
                 });
-                let valid = !d.name.trim().is_empty() && (!d.protect || (!d.pw.is_empty() && d.pw == d.pw2));
+                let valid = compress_name_ok(&d.name, d.fmt.ext()) && (!d.protect || (!d.pw.is_empty() && d.pw == d.pw2));
                 if act == theme::DialogAction::Primary && valid {
                     let clean: String = d.name.trim().chars().filter(|c| !matches!(c, '/' | '\\' | '\0')).collect();
                     let ext = format!(".{}", d.fmt.ext());
@@ -1019,6 +1053,10 @@ impl App {
                             if done { "" } else { t(" · buscando…") }
                         );
                         ui.label(egui::RichText::new(summary).size(12.0).color(pal.subtle));
+                        if total > groups.len() {
+                            // la lista se recorta: que se sepa
+                            ui.label(egui::RichText::new(tf("Se muestran los {} primeros grupos de {}", &[&groups.len(), &total])).size(12.0).color(pal.warn));
+                        }
                         ui.separator();
                         for (gi, (size, files)) in groups.iter().enumerate() {
                             let Some(first) = files.first() else { continue };
@@ -1049,20 +1087,28 @@ impl App {
                         }
                     });
                 if let Some(f) = trash {
-                    match crate::extras::trash_delete(&f) {
-                        Ok(()) => {
-                            let mut g = crate::thumbs::lock(&d.job.groups);
-                            for grp in g.iter_mut() {
-                                grp.1.retain(|x| *x != f);
+                    // la papelera puede tardar (otro disco, red): en un hilo
+                    let job = d.job.clone();
+                    self.spawn_io(
+                        {
+                            let f = f.clone();
+                            move || crate::extras::trash_delete(&f)
+                        },
+                        move |a, r| match r {
+                            Ok(()) => {
+                                let mut g = crate::thumbs::lock(&job.groups);
+                                for grp in g.iter_mut() {
+                                    grp.1.retain(|x| *x != f);
+                                }
+                                g.retain(|grp| grp.1.len() > 1);
+                                drop(g);
+                                a.push_undo(Undo::Trashed(vec![f.clone()]), true);
+                                a.ux_announce(crate::i18n::tn("{} elemento movido a la papelera|{} elementos movidos a la papelera", 1, &[]), true);
+                                a.refresh();
                             }
-                            g.retain(|grp| grp.1.len() > 1);
-                            drop(g);
-                            self.push_undo(Undo::Trashed(vec![f.clone()]), true);
-                            self.ux_announce(crate::i18n::tn("{} elemento movido a la papelera|{} elementos movidos a la papelera", 1, &[]), true);
-                            self.refresh();
-                        }
-                        Err(e) => self.say(format!("{} — {}: {e}", t("Mover a la papelera"), f.display()), true),
-                    }
+                            Err(e) => a.say(format!("{} — {}: {e}", t("Mover a la papelera"), f.display()), true),
+                        },
+                    );
                 }
                 if let Some(f) = &show {
                     if let Some(parent) = f.parent() {
@@ -1080,4 +1126,13 @@ impl App {
             self.dlg = dlg;
         }
     }
+}
+
+/// El nombre del comprimido sirve: sin `/`, `\\` ni `\0` (que se quitan) queda algo más que la
+/// extensión, que no sea `.` ni `..` (si no, saldría un archivo oculto `.zip` o una ruta rara).
+fn compress_name_ok(name: &str, ext: &str) -> bool {
+    let clean: String = name.trim().chars().filter(|c| !matches!(c, '/' | '\\' | '\0')).collect();
+    let clean = clean.trim();
+    let stem = clean.strip_suffix(&format!(".{ext}")).unwrap_or(clean);
+    !stem.trim().is_empty() && stem != "." && stem != ".."
 }

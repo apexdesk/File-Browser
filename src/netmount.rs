@@ -158,7 +158,7 @@ pub fn strip_pass(uri: &str) -> (String, Option<String>) {
 /// Conexiones hechas desde aquí (Windows y macOS): (dirección, carpeta). Se enseñan en «Red» con
 /// «Desconectar».
 #[cfg(any(windows, target_os = "macos"))]
-static CONNS: std::sync::Mutex<Vec<(String, PathBuf)>> = std::sync::Mutex::new(Vec::new());
+static CONNS: crate::vfs::sync::Mutex<Vec<(String, PathBuf)>> = crate::vfs::sync::Mutex::new(Vec::new());
 
 #[cfg(any(windows, target_os = "macos"))]
 fn remember(uri: &str, p: &std::path::Path) {
@@ -236,6 +236,78 @@ mod imp {
         }
     }
 
+    /// Carpetas que comparte un servidor SMB (NetShareEnum). Si hace falta identificarse, se abre antes
+    /// la sesión con `\\servidor\IPC$` con el usuario y la contraseña del formulario.
+    fn list_shares(l: &Login, host: &str) -> Result<Vec<String>, String> {
+        #[repr(C)]
+        #[allow(dead_code)]
+        struct ShareInfo1 {
+            netname: *mut u16,
+            kind: u32,
+            remark: *mut u16,
+        }
+        #[link(name = "netapi32")]
+        unsafe extern "system" {
+            fn NetShareEnum(server: *const u16, level: u32, buf: *mut *mut u8, max: u32, read: *mut u32, total: *mut u32, resume: *mut u32) -> u32;
+            fn NetApiBufferFree(buf: *mut u8) -> u32;
+        }
+        let server = wide(&format!(r"\\{host}"));
+        let enum_once = || -> Result<Vec<String>, u32> {
+            let mut buf: *mut u8 = std::ptr::null_mut();
+            let (mut read, mut total, mut resume) = (0u32, 0u32, 0u32);
+            // SAFETY: `server` es una cadena ancha terminada en NUL; la API reserva `buf` y se libera
+            // con NetApiBufferFree; se leen `read` entradas de nivel 1.
+            let code = unsafe { NetShareEnum(server.as_ptr(), 1, &mut buf, u32::MAX, &mut read, &mut total, &mut resume) };
+            if code != 0 && code != 234 {
+                if !buf.is_null() {
+                    unsafe { NetApiBufferFree(buf) };
+                }
+                return Err(code);
+            }
+            let mut out = Vec::new();
+            if !buf.is_null() {
+                let items = unsafe { std::slice::from_raw_parts(buf as *const ShareInfo1, read.min(10_000) as usize) };
+                for it in items {
+                    // sólo carpetas (STYPE_DISKTREE), sin las administrativas (C$, ADMIN$: bit especial)
+                    if it.kind & 0xFF != 0 || it.kind & 0x8000_0000 != 0 || it.netname.is_null() {
+                        continue;
+                    }
+                    let mut n = 0;
+                    while n < 512 && unsafe { *it.netname.add(n) } != 0 {
+                        n += 1;
+                    }
+                    out.push(String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(it.netname, n) }));
+                }
+                unsafe { NetApiBufferFree(buf) };
+            }
+            out.sort_by_key(|x| x.to_lowercase());
+            Ok(out)
+        };
+        match enum_once() {
+            Ok(v) => return Ok(v),
+            Err(5 | 1326 | 86) if !l.anon && !l.user.is_empty() => {}
+            Err(c) => return Err(message(c)),
+        }
+        let mut rname = wide(&format!(r"\\{host}\IPC$"));
+        let res = NetResource {
+            scope: 0,
+            kind: 0, // RESOURCETYPE_ANY
+            display: 0,
+            usage: 0,
+            local: std::ptr::null_mut(),
+            remote: rname.as_mut_ptr(),
+            comment: std::ptr::null_mut(),
+            provider: std::ptr::null_mut(),
+        };
+        let (wu, wp) = (wide(&l.user), wide(&l.pass));
+        // SAFETY: como en `connect`: `res` apunta a `rname` y las cadenas viven durante la llamada.
+        let code = unsafe { WNetAddConnection2W(&res, wp.as_ptr(), wu.as_ptr(), 0) };
+        if code != 0 && code != 1219 {
+            return Err(message(code));
+        }
+        enum_once().map_err(message)
+    }
+
     pub fn connect(l: &Login) -> Result<PathBuf, String> {
         let p = parse(&l.uri).ok_or_else(|| t("Dirección no válida").to_string())?;
         if p.kind == Kind::Sftp {
@@ -244,13 +316,18 @@ mod imp {
         if !unc_ok(&p.host, &p.path) {
             return Err(t("Dirección no válida").into());
         }
-        let remote = match &p.kind {
-            Kind::Smb => {
-                if p.path.is_empty() {
-                    return Err(t("Indica también el recurso compartido: smb://servidor/recurso").into());
-                }
-                format!(r"\\{}\{}", p.host, p.path.join(r"\"))
+        let mut p = p;
+        if p.kind == Kind::Smb && p.path.is_empty() {
+            // sin recurso: se piden los que comparte el servidor; si hay uno solo, se usa ese
+            let shares = list_shares(l, &p.host)?;
+            match shares.as_slice() {
+                [one] => p.path = vec![one.clone()],
+                [] => return Err(t("El servidor no comparte ninguna carpeta").into()),
+                many => return Err(tf("Indica también el recurso compartido (smb://servidor/recurso). El servidor comparte: {}", &[&many.join(", ")])),
             }
+        }
+        let remote = match &p.kind {
+            Kind::Smb => format!(r"\\{}\{}", p.host, p.path.join(r"\")),
             Kind::Dav { tls } => {
                 // \\host@SSL@puerto\DavWWWRoot\ruta
                 let mut srv = p.host.clone();

@@ -5,6 +5,7 @@ mod content;
 mod file;
 mod font;
 mod image;
+mod nav;
 mod obj;
 mod render;
 mod tables;
@@ -33,7 +34,8 @@ fn no_password() -> Fail {
 impl From<Fail> for Error {
     fn from(f: Fail) -> Error {
         match f.0.as_str() {
-            NEEDS_PASSWORD | WRONG_PASSWORD => Error::Encrypted,
+            NEEDS_PASSWORD => Error::Encrypted,
+            WRONG_PASSWORD => Error::WrongPassword,
             "unsupported PDF encryption" => Error::Unsupported,
             _ => Error::Malformed(f.0),
         }
@@ -48,8 +50,8 @@ pub(crate) struct Doc {
 }
 
 impl Doc {
-    pub fn open(data: Vec<u8>, limits: &Limits) -> Result<Doc, Error> {
-        let inner = render::Document::open(Arc::from(data), None, limits.max_pages)?;
+    pub fn open(data: Vec<u8>, limits: &Limits, password: Option<&str>) -> Result<Doc, Error> {
+        let inner = render::Document::open(Arc::from(data), password, limits.max_pages)?;
         if inner.page_count() == 0 {
             return Err(Error::Malformed("the PDF file has no pages".into()));
         }
@@ -69,6 +71,14 @@ impl Doc {
         let fallback = |style: &font::Style, base: &str| fonts.pdf_font(&style.family, style.bold, style.italic, style.serif, style.mono, base);
         let r = self.inner.render(n, width, &fallback, limits, cancel)?;
         Ok(Image { width: r.width, height: r.height, rgba: r.rgba })
+    }
+
+    pub fn outline(&self) -> Vec<crate::OutlineItem> {
+        self.inner.outline()
+    }
+
+    pub fn links(&self, n: usize) -> Vec<crate::Link> {
+        self.inner.links(n)
     }
 
     pub fn runs(&mut self, n: usize) -> Result<Vec<TextRun>, Error> {

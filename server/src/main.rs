@@ -30,9 +30,12 @@ filebrowser-server — comparte carpetas por HTTP (por defecto, solo lectura)
 Uso: filebrowser-server [opciones] CARPETA [CARPETA…]
 
   --bind DIR     dirección de escucha (por defecto 127.0.0.1; usa 0.0.0.0 para la red local)
-  --port N       puerto (por defecto: uno libre elegido por el sistema)
+  --port N       puerto (por defecto el 8765 o, si está ocupado, uno de los siguientes; siempre el
+                 mismo, así el navegador conserva los ajustes del cliente web entre arranques)
   --ttl TIEMPO   caduca pasado ese tiempo: 30s, 90m, 2h, 1d (por defecto: sin caducidad)
   --max-conn N   conexiones simultáneas máximas (por defecto 32)
+  --max-per-ip N conexiones simultáneas desde una misma IP (por defecto 8; súbelo si muchos
+                 usuarios llegan tras la misma NAT)
   --tls          HTTPS con certificado autofirmado (el navegador avisará; se imprime la huella)
   --write        deja también subir, borrar, mover y copiar (por defecto, solo lectura)
   --max-upload N tamaño máximo de un archivo subido, en MiB (por defecto 2048)
@@ -55,6 +58,7 @@ struct Opts {
     port: u16,
     ttl: Option<Duration>,
     max_conn: usize,
+    max_per_ip: usize,
     hidden: bool,
     proxy: bool,
     tls: bool,
@@ -80,7 +84,7 @@ fn parse_ttl(s: &str) -> Option<Duration> {
 }
 
 fn parse_args(args: Vec<String>) -> Result<Opts, String> {
-    let mut o = Opts { dirs: Vec::new(), bind: IpAddr::V4(Ipv4Addr::LOCALHOST), port: 0, ttl: None, max_conn: 32, hidden: false, proxy: false, tls: false, i_know: false, write: false, max_upload_mib: 2048, user: None, password_file: None };
+    let mut o = Opts { dirs: Vec::new(), bind: IpAddr::V4(Ipv4Addr::LOCALHOST), port: 0, ttl: None, max_conn: 32, max_per_ip: 8, hidden: false, proxy: false, tls: false, i_know: false, write: false, max_upload_mib: 2048, user: None, password_file: None };
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         let mut val = |name: &str| it.next().ok_or_else(|| format!("{name} necesita un valor"));
@@ -91,6 +95,9 @@ fn parse_args(args: Vec<String>) -> Result<Opts, String> {
             "--ttl" => o.ttl = Some(parse_ttl(&val("--ttl")?).ok_or("--ttl: usa por ejemplo 30s, 90m, 2h, 1d")?),
             "--max-conn" => {
                 o.max_conn = val("--max-conn")?.parse().ok().filter(|n| (1..=1024).contains(n)).ok_or("--max-conn: entre 1 y 1024")?
+            }
+            "--max-per-ip" => {
+                o.max_per_ip = val("--max-per-ip")?.parse().ok().filter(|n| (1..=1024).contains(n)).ok_or("--max-per-ip: entre 1 y 1024")?
             }
             "--hidden" => o.hidden = true,
             "--proxy" => o.proxy = true,
@@ -191,7 +198,13 @@ fn run() -> Result<(), String> {
         None if o.password_file.is_some() => return Err("--password-file necesita --user".into()),
         None => None,
     };
-    let listener = TcpListener::bind(SocketAddr::new(o.bind, o.port)).map_err(|e| format!("no se pudo abrir el puerto: {e}"))?;
+    // sin --port: un puerto fijo conocido (el primero libre de unos pocos) antes que uno al azar
+    let listener = if o.port == 0 {
+        (8765..8775).find_map(|p| TcpListener::bind(SocketAddr::new(o.bind, p)).ok()).map(Ok).unwrap_or_else(|| TcpListener::bind(SocketAddr::new(o.bind, 0)))
+    } else {
+        TcpListener::bind(SocketAddr::new(o.bind, o.port))
+    }
+    .map_err(|e| format!("no se pudo abrir el puerto: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let host = if o.bind.is_unspecified() { lan_ip().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)) } else { o.bind };
     let host = match host {
@@ -281,6 +294,7 @@ fn run() -> Result<(), String> {
     let mut ctx = server::Ctx::new(roots, token, o.hidden, o.write, o.max_upload_mib.saturating_mul(1 << 20), tls_cfg);
     ctx.auth = auth;
     ctx.proxy = o.proxy;
+    ctx.max_per_ip = o.max_per_ip;
     server::serve(listener, Arc::new(ctx), o.max_conn);
     Ok(())
 }
@@ -288,10 +302,14 @@ fn run() -> Result<(), String> {
 fn main() {
     // el perfil de publicación desenrolla (lo necesita el gestor para aislar decodificadores); aquí un
     // pánico en cualquier hilo sigue tumbando el proceso entero, como con `panic = "abort"`
+    // Un pánico atendiendo una conexión sólo cierra esa conexión (su hilo se deshace y suelta sus huecos);
+    // en cualquier otro hilo (el que acepta conexiones, el de caducidad) sigue tumbando el proceso.
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |i| {
         prev(i);
-        std::process::abort();
+        if std::thread::current().name() != Some(server::CONN_THREAD) {
+            std::process::abort();
+        }
     }));
     if let Err(e) = run() {
         eprintln!("filebrowser-server: {e}");

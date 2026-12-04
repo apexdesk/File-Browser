@@ -282,7 +282,7 @@ impl App {
             }
             VMode::Recent => {
                 let list = self.cfg.recent.clone();
-                let (tx, generation, ctx) = (self.load_tx.clone(), self.generation, self.ctx.clone());
+                let (tx, generation, ctx) = (self.load_tx.clone(), self.generation, crate::vfs::bg(&self.ctx));
                 crate::vfs::thread::spawn(move || {
                     // un archivo de un servidor SFTP se guarda por su dirección: se busca en el espejo si
                     // ese servidor está conectado (si no, no se muestra pero sigue en la lista)
@@ -294,7 +294,7 @@ impl App {
                             None => Some(p.clone()),
                         })
                         .filter(|p| seen.insert(p.clone()))
-                        .filter_map(|p| fsys::entry_from_path(&p, p.to_string_lossy().into_owned()))
+                        .filter_map(|p| fsys::entry_from_path(&p, &p))
                         .collect();
                     let _ = tx.send(fsys::LoadMsg::Chunk(generation, ents));
                     let _ = tx.send(fsys::LoadMsg::Done(generation, None));
@@ -302,7 +302,7 @@ impl App {
                 });
             }
             VMode::Trash => {
-                let (tx, generation, cur, ctx) = (self.load_tx.clone(), self.generation, self.gen_shared.clone(), self.ctx.clone());
+                let (tx, generation, cur, ctx) = (self.load_tx.clone(), self.generation, self.gen_shared.clone(), crate::vfs::bg(&self.ctx));
                 let slot = self.trash_rows.clone();
                 crate::vfs::thread::spawn(move || {
                     match extras::trash_list() {
@@ -321,6 +321,7 @@ impl App {
                                     };
                                     fsys::Entry {
                                         name: full.into_boxed_str(),
+                                        raw: None,
                                         size: r.size,
                                         mtime: r.time,
                                         kind,
@@ -619,7 +620,7 @@ impl App {
             return;
         }
         self.sort_pending = true;
-        let (seq, entries, tx, ctx) = (self.sort_seq, self.entries.clone(), self.sort_tx.clone(), self.ctx.clone());
+        let (seq, entries, tx, ctx) = (self.sort_seq, self.entries.clone(), self.sort_tx.clone(), crate::vfs::bg(&self.ctx));
         let spec = SortSpec {
             key: self.cfg.sort,
             asc: self.cfg.asc,
@@ -881,7 +882,14 @@ impl App {
         if self.vmode == VMode::Trash {
             return Vec::new(); // lo de la papelera no está en esas rutas: tiene sus propias acciones
         }
-        self.selected_names().into_iter().map(|n| self.cwd.join(n)).collect()
+        // con el nombre real de cada uno (puede no ser UTF-8)
+        let mut v = Vec::new();
+        self.for_each_selected(|i| {
+            if let Some(e) = self.entries.get(i as usize) {
+                v.push(e.path_in(&self.cwd));
+            }
+        });
+        v
     }
 
     pub(super) fn move_cursor(&mut self, delta: isize, extend: bool) {
@@ -1288,9 +1296,17 @@ impl App {
         let n = self.tabs.len();
         let h = 34.0;
         let plus_w = 32.0;
-        let tab_w = ((max_w - plus_w - 8.0) / n as f32 - 4.0).clamp(90.0, 210.0);
+        const MIN_TAB: f32 = 90.0;
+        // las que no caben no salen de la ventana: se ve un tramo que contiene la activa y un botón
+        // «⋯» con la lista de todas
+        let more_w = 32.0;
+        let overflow = n as f32 * (MIN_TAB + 4.0) + plus_w + 8.0 > max_w;
+        let room = max_w - plus_w - 8.0 - if overflow { more_w + 4.0 } else { 0.0 };
+        let slots = if overflow { ((room / (MIN_TAB + 4.0)).floor() as usize).clamp(1, n) } else { n };
+        let start = if overflow { self.cur_tab.saturating_sub(slots - 1).min(n - slots) } else { 0 };
+        let tab_w = (room / slots as f32 - 4.0).clamp(MIN_TAB, 210.0);
         // solo el ancho necesario: el resto de la barra queda libre para arrastrar la ventana
-        let need = (n as f32 * (tab_w + 4.0) + plus_w + 8.0).min(max_w);
+        let need = (slots as f32 * (tab_w + 4.0) + plus_w + 8.0 + if overflow { more_w + 4.0 } else { 0.0 }).min(max_w);
         let (rect, _) = ui.allocate_exact_size(vec2(need, h), Sense::hover());
         let p = ui.painter().clone();
         let mut switch = None;
@@ -1298,8 +1314,8 @@ impl App {
         let mut dup = None;
         let mut others = None;
         let font = FontId::proportional(13.0);
-        for i in 0..n {
-            let r = Rect::from_min_size(pos2(rect.left() + i as f32 * (tab_w + 4.0), rect.top() + 3.0), vec2(tab_w, h - 6.0));
+        for i in start..start + slots {
+            let r = Rect::from_min_size(pos2(rect.left() + (i - start) as f32 * (tab_w + 4.0), rect.top() + 3.0), vec2(tab_w, h - 6.0));
             let id = ui.id().with(("tab", i));
             let resp = ui.interact(r, id, Sense::click());
             let active = i == self.cur_tab;
@@ -1372,7 +1388,30 @@ impl App {
                 }
             });
         }
-        let pr = Rect::from_min_size(pos2(rect.left() + n as f32 * (tab_w + 4.0) + 2.0, rect.top() + 3.0), vec2(28.0, 28.0));
+        let mut x_end = rect.left() + slots as f32 * (tab_w + 4.0) + 2.0;
+        if overflow {
+            let mr = Rect::from_min_size(pos2(x_end, rect.top() + 3.0), vec2(28.0, 28.0));
+            let mresp = ui.interact(mr, ui.id().with("tab_more"), Sense::click());
+            let hidden = n - slots;
+            mresp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, crate::i18n::tn("{} pestaña más|{} pestañas más", hidden, &[&hidden])));
+            let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&mresp));
+            p.rect_filled(mr, CornerRadius::same(9), if mresp.hovered() || open { pal.hover } else { pal.surface.gamma_multiply(0.55) });
+            theme::focus_ring(ui, &pal, &mresp, 9.0);
+            theme::draw_glyph(&p, mr.center(), 15.0, Glyph::More, pal.subtle);
+            let mresp = mresp.on_hover_text(crate::i18n::tn("{} pestaña más|{} pestañas más", hidden, &[&hidden]));
+            egui::Popup::menu(&mresp).show(|ui| {
+                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                    for i in 0..n {
+                        let title = self.tab_title(i);
+                        if ui.selectable_label(i == self.cur_tab, title).clicked() {
+                            switch = Some(i);
+                        }
+                    }
+                });
+            });
+            x_end += more_w + 4.0;
+        }
+        let pr = Rect::from_min_size(pos2(x_end, rect.top() + 3.0), vec2(28.0, 28.0));
         let presp = ui.interact(pr, ui.id().with("tab_plus"), Sense::click());
         presp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, t("Nueva pestaña")));
         p.rect_filled(pr, CornerRadius::same(9), if presp.hovered() { pal.hover } else { pal.surface.gamma_multiply(0.55) });
@@ -1445,13 +1484,25 @@ pub(super) fn quick_stat(path: &Path) -> Option<(bool, bool)> {
     if crate::vfs::WEB {
         return Some((path.v_is_dir(), path.v_exists()));
     }
+    // una unidad que no contesta deja el hilo colgado en el `stat`: mientras siga así, no se lanzan
+    // más hilos contra ella (se contesta None enseguida, sin esperar)
+    static STUCK: crate::vfs::sync::Mutex<Vec<PathBuf>> = crate::vfs::sync::Mutex::new(Vec::new());
+    let key: PathBuf = path.components().take(3).collect();
+    if crate::thumbs::lock(&STUCK).contains(&key) {
+        return None;
+    }
     let (tx, rx) = channel();
     let p = path.to_path_buf();
+    crate::thumbs::lock(&STUCK).push(key.clone());
+    let k2 = key.clone();
     crate::vfs::thread::spawn(move || {
         let d = p.v_is_dir();
         let _ = tx.send((d, d || p.v_exists()));
+        crate::thumbs::lock(&STUCK).retain(|k| *k != k2);
     });
-    rx.recv_timeout(Duration::from_millis(300)).ok()
+    // se espera poco: un disco local contesta en microsegundos; lo demás sigue como carpeta y la
+    // carga en segundo plano dirá si no se puede leer
+    rx.recv_timeout(Duration::from_millis(150)).ok()
 }
 
 impl App {

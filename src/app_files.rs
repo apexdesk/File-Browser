@@ -89,28 +89,34 @@ fn col_text(id: &str, e: &fsys::Entry, x: Option<&fsys::ExtraMeta>) -> String {
     }
 }
 
+/// Elementos que se leen como mucho de una carpeta para una columna estática.
+pub(super) const COL_MAX: usize = 20_000;
+
 impl App {
     /// Listado ligero de una carpeta para las columnas estáticas (con caché de unos segundos).
     fn col_rows(&mut self, dir: &Path) -> Arc<Vec<(String, bool)>> {
-        let cached = self.col_cache.get(dir).cloned();
-        if let Some((t0, v)) = &cached {
+        let hidden = self.cfg.show_hidden;
+        // lo guardado con los ocultos en otro estado no sirve
+        let cached = self.col_cache.get(dir).cloned().filter(|(_, h, _)| *h == hidden);
+        if let Some((t0, _, v)) = &cached {
             if t0.elapsed() < Duration::from_secs(3) {
                 return v.clone();
             }
         }
         // el listado se lee en un hilo (una carpeta de red o un disco dormido no debe congelar la ventana)
         if self.col_busy.insert(dir.to_path_buf()) {
-            let hidden = self.cfg.show_hidden;
             let d = dir.to_path_buf();
             self.spawn_io(
                 {
                     let d = d.clone();
                     move || {
                         let mut rows: Vec<(String, bool)> = Vec::new();
+                        // ocultos como en la lista: punto, atributo de Windows y `.hidden`
+                        let listed = if hidden { Default::default() } else { fsys::hidden_list(&d) };
                         if let Ok(rd) = crate::vfs::fs::read_dir(&d) {
-                            for e in rd.flatten().take(20_000) {
+                            for e in rd.flatten().take(COL_MAX) {
                                 let n = e.file_name().to_string_lossy().into_owned();
-                                if !hidden && n.starts_with('.') {
+                                if !hidden && (fsys::is_hidden_entry(&e) || listed.contains(&n)) {
                                     continue;
                                 }
                                 let dir = e.file_type().map(|t| t.v_is_dir() || (t.v_is_symlink() && e.path().v_is_dir())).unwrap_or(false);
@@ -126,11 +132,11 @@ impl App {
                     if a.col_cache.len() > 64 {
                         a.col_cache.clear();
                     }
-                    a.col_cache.insert(d, (Instant::now(), v));
+                    a.col_cache.insert(d, (Instant::now(), hidden, v));
                 },
             );
         }
-        cached.map(|(_, v)| v).unwrap_or_default()
+        cached.map(|(_, _, v)| v).unwrap_or_default()
     }
 
     /// Columna estática (carpeta ascendente o contenido de la carpeta seleccionada).
@@ -141,8 +147,14 @@ impl App {
         let folder_tex = if self.cfg.sys_icons { self.sys.folder(&self.ctx, None) } else { None };
         let mut out = None;
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(0.0, 0.0))), |ui| {
-            egui::ScrollArea::vertical().id_salt(("col_static", salt)).auto_shrink([false, false]).show_rows(ui, 28.0, rows.len(), |ui, range| {
+            // una carpeta enorme se corta en `COL_MAX`: la última fila lo dice
+            let cut = rows.len() >= COL_MAX;
+            egui::ScrollArea::vertical().id_salt(("col_static", salt)).auto_shrink([false, false]).show_rows(ui, 28.0, rows.len() + cut as usize, |ui, range| {
                 for i in range {
+                    if i >= rows.len() {
+                        ui.label(egui::RichText::new(tf("Sólo se muestran los primeros {} elementos", &[&COL_MAX])).size(12.0).color(pal.subtle));
+                        continue;
+                    }
                     let (name, is_dir) = &rows[i];
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
                     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, hl == Some(name.as_str()), name));
@@ -856,7 +868,7 @@ impl App {
                 if let Some(pos) = hovered_pos {
                     let idx = self.order[pos];
                     if let Some(e) = self.entries.get(idx as usize).filter(|e| e.is_dir()) {
-                        let p = self.cwd.join(&*e.name);
+                        let p = e.path_in(&self.cwd);
                         self.new_tab_bg(p);
                     }
                 }
@@ -934,7 +946,7 @@ impl App {
                         };
                         let idx = self.order[pos];
                         let e = &self.entries[idx as usize];
-                        if e.is_dir() && !self.is_sel(idx) { Some(self.cwd.join(&*e.name)) } else { None }
+                        if e.is_dir() && !self.is_sel(idx) { Some(e.path_in(&self.cwd)) } else { None }
                     });
                     if let Some(t) = target {
                         // Ctrl (Opción en macOS) copia, Mayús mueve; sin teclas, a otro volumen se copia
@@ -1075,11 +1087,11 @@ impl App {
                     }
                     let sub = pal.subtle;
                     if !lc.cols.is_empty() {
-                        let key = self.cwd.join(&*e.name);
+                        let key = e.path_in(&self.cwd);
                         if lc.cols.iter().any(|c| c.def.meta) && !self.extra_cache.contains_key(&key) && self.extra_pending.len() < 64 && !self.extra_pending.contains(&key) {
                             // en un hilo: owner/elementos pueden tocar la red o NSS; la celda sale vacía hasta que llegue
                             self.extra_pending.insert(key.clone());
-                            let (tx, k, d, c) = (self.extra_tx.clone(), key.clone(), e.is_dir(), self.ctx.clone());
+                            let (tx, k, d, c) = (self.extra_tx.clone(), key.clone(), e.is_dir(), crate::vfs::bg(&self.ctx));
                             crate::vfs::thread::spawn(move || {
                                 let m = fsys::extra_meta(&k, d);
                                 let _ = tx.send((k, m));
@@ -1139,7 +1151,7 @@ impl App {
                         Some(pos) => {
                             let idx = self.order[pos];
                             let e = &self.entries[idx as usize];
-                            (e.is_dir() && !self.is_sel(idx)).then(|| self.cwd.join(&*e.name))
+                            (e.is_dir() && !self.is_sel(idx)).then(|| e.path_in(&self.cwd))
                         }
                         None => {
                             let o = self.other.as_deref()?;
@@ -1157,13 +1169,15 @@ impl App {
         });
         self.kin_off = out.state.offset.y;
         center_pos_cell = vis_center;
-        self.hover_name = hover_pos_idx.and_then(|p| self.order.get(p)).and_then(|&i| entries.get(i as usize)).map(|e| e.name.to_string());
+        let hover_e = hover_pos_idx.and_then(|p| self.order.get(p)).and_then(|&i| entries.get(i as usize));
+        let hover_path = hover_e.map(|e| e.path_in(&self.cwd));
+        self.hover_name = hover_e.map(|e| e.name.to_string());
         // carpeta bajo el puntero: destino de lo que se suelte desde otra aplicación
         if let Some(e) = hover_pos_idx.and_then(|p| self.order.get(p)).and_then(|&i| entries.get(i as usize)).filter(|e| e.is_dir()) {
-            self.hover_dir = Some(self.cwd.join(&*e.name));
+            self.hover_dir = Some(e.path_in(&self.cwd));
         }
         if let Some(n) = &mut self.hover_name {
-            if self.ux.links.get(&self.cwd.join(&*n)) == Some(&true) {
+            if hover_path.as_ref().is_some_and(|hp| self.ux.links.get(hp) == Some(&true)) {
                 n.push_str("  ·  ");
                 n.push_str(t("Enlace roto"));
             }
@@ -1358,7 +1372,7 @@ impl App {
                     if ui.button(t("Cortar")).clicked() {
                         cmd = Some(Cmd::Cut);
                     }
-                    if self.clipboard.is_some() && ui.button(t("Pegar")).clicked() {
+                    if (self.clipboard.is_some() || self.sys_clip) && ui.button(t("Pegar")).clicked() {
                         cmd = Some(Cmd::Paste);
                     }
                     if ui.button(t("Eliminar")).clicked() {
@@ -1429,7 +1443,7 @@ impl App {
         if self.thumbs.has(key) || self.thumbs.is_failed(key) {
             return;
         }
-        want.push((pos, Request { key, path: self.cwd.join(&*e.name) }));
+        want.push((pos, Request { key, path: e.path_in(&self.cwd) }));
     }
 
     fn special_of(&self, e: &Entry) -> Option<&'static str> {
@@ -1449,7 +1463,7 @@ impl App {
             self.sys.folder(&self.ctx, sp)
         } else if matches!(e.ext().to_ascii_lowercase().as_str(), "exe" | "lnk" | "ico" | "scr" | "url") {
             // programas y accesos directos: su icono propio (el del juego o aplicación), no el genérico
-            let own = self.sys.for_path(&self.ctx, &self.cwd.join(&*e.name));
+            let own = self.sys.for_path(&self.ctx, &e.path_in(&self.cwd));
             own.or_else(|| self.sys.file(&self.ctx, e.ext()))
         } else {
             self.sys.file(&self.ctx, e.ext())
@@ -1528,7 +1542,7 @@ impl App {
                 }
                 if self.vmode != VMode::Dir {
                     let Some(en) = self.entries.get(c as usize) else { return };
-                    let p = self.cwd.join(&*en.name);
+                    let p = en.path_in(&self.cwd);
                     if ui.button(t("Mostrar en su carpeta")).clicked() {
                         self.reveal(&p);
                         ui.close();
@@ -1538,14 +1552,14 @@ impl App {
                 }
                 let Some(e) = self.entries.get(c as usize) else { return };
                 if e.is_dir() {
-                    let p = self.cwd.join(&*e.name);
+                    let p = e.path_in(&self.cwd);
                     if ui.button(t("Abrir en una pestaña nueva")).clicked() {
                         self.new_tab_bg(p.clone());
                         ui.close();
                     }
                     self.sys_term_menu_item(ui, &p);
                 } else if self.sel_count == 1 {
-                    let p = self.cwd.join(&*e.name);
+                    let p = e.path_in(&self.cwd);
                     // `is_program` lee el archivo: una vez por menú y en un hilo, no en cada fotograma
                     if self.prog_cache.as_ref().map(|(q, _)| *q != p).unwrap_or(true) {
                         self.prog_cache = Some((p.clone(), None));
@@ -1572,7 +1586,7 @@ impl App {
                 }
                 let Some(e) = self.entries.get(c as usize) else { return };
                 if e.is_dir() {
-                    let p = self.cwd.join(&*e.name);
+                    let p = e.path_in(&self.cwd);
                     let has = self.is_fav(&p);
                     if ui.button(if has { t("Quitar de favoritos") } else { t("Añadir a favoritos") }).clicked() {
                         self.toggle_fav(p.clone());
@@ -1598,7 +1612,7 @@ impl App {
             self.undo();
             ui.close();
         }
-        if ui.add_enabled(self.clipboard.is_some(), menus::sc_btn(t("Pegar"), Cmd::Paste)).clicked() {
+        if ui.add_enabled(self.clipboard.is_some() || self.sys_clip, menus::sc_btn(t("Pegar"), Cmd::Paste)).clicked() {
             self.do_paste();
             ui.close();
         }
@@ -1669,11 +1683,12 @@ impl App {
             }
         } else {
             ui.separator();
-            if ui.button(t("Nueva carpeta")).clicked() {
+            let ro = self.is_ro(&self.cwd.clone());
+            if ui.add_enabled(!ro, egui::Button::new(t("Nueva carpeta"))).clicked() {
                 self.new_folder();
                 ui.close();
             }
-            if ui.button(t("Nuevo archivo vacío…")).clicked() {
+            if ui.add_enabled(!ro, egui::Button::new(t("Nuevo archivo vacío…"))).clicked() {
                 self.dlg = Dlg::NewFile(t("Nuevo archivo.txt").into());
                 ui.close();
             }

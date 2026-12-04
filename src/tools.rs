@@ -6,7 +6,8 @@ use crate::vfs::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AO};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use crate::vfs::sync::Mutex;
 
 // ---------------------------------------------------------------------------
 // ZIP
@@ -43,7 +44,7 @@ pub struct CompressOpts {
     pub password: Option<String>,
 }
 
-pub fn compress_paths(srcs: &[PathBuf], out: &Path, o: &CompressOpts, p: &Progress, ctx: &egui::Context) -> Result<(), String> {
+pub fn compress_paths(srcs: &[PathBuf], out: &Path, o: &CompressOpts, p: &Progress, ctx: &crate::vfs::Ctx) -> Result<(), String> {
     match o.fmt {
         ArchFmt::Zip => zip_paths(srcs, out, o, p, ctx),
         ArchFmt::TarGz => targz_paths(srcs, out, o, p, ctx),
@@ -93,7 +94,7 @@ fn child_name(parent: &str, e: &fs::DirEntry) -> String {
     format!("{parent}/{}", e.file_name().to_string_lossy())
 }
 
-fn zip_paths(srcs: &[PathBuf], out: &Path, o: &CompressOpts, p: &Progress, ctx: &egui::Context) -> Result<(), String> {
+fn zip_paths(srcs: &[PathBuf], out: &Path, o: &CompressOpts, p: &Progress, ctx: &crate::vfs::Ctx) -> Result<(), String> {
     let f = File::create(out).map_err(|e| e.to_string())?;
     let mut zw = zip::ZipWriter::new(io::BufWriter::new(f));
     let mut opts = zip::write::SimpleFileOptions::default();
@@ -117,7 +118,7 @@ fn zip_paths(srcs: &[PathBuf], out: &Path, o: &CompressOpts, p: &Progress, ctx: 
     Ok(())
 }
 
-fn targz_paths(srcs: &[PathBuf], out: &Path, o: &CompressOpts, p: &Progress, ctx: &egui::Context) -> Result<(), String> {
+fn targz_paths(srcs: &[PathBuf], out: &Path, o: &CompressOpts, p: &Progress, ctx: &crate::vfs::Ctx) -> Result<(), String> {
     let f = File::create(out).map_err(|e| e.to_string())?;
     let gz = flate2::write::GzEncoder::new(io::BufWriter::new(f), flate2::Compression::new(o.level.min(9)));
     let mut b = tar::Builder::new(gz);
@@ -148,7 +149,7 @@ fn tar_header(md: &fs::Metadata) -> tar::Header {
 }
 
 /// `name` es una ruta (no texto): tar guarda los nombres byte a byte, también los que no son UTF-8.
-fn tar_tree<W: Write>(b: &mut tar::Builder<W>, path: &Path, name: &Path, p: &Progress, ctx: &egui::Context) -> Result<(), String> {
+fn tar_tree<W: Write>(b: &mut tar::Builder<W>, path: &Path, name: &Path, p: &Progress, ctx: &crate::vfs::Ctx) -> Result<(), String> {
     let shown = || name.to_string_lossy().into_owned();
     if p.cancelled() {
         return Err(crate::i18n::t("cancelado").into());
@@ -184,7 +185,7 @@ fn tar_tree<W: Write>(b: &mut tar::Builder<W>, path: &Path, name: &Path, p: &Pro
     Ok(())
 }
 
-fn sevenz_paths(srcs: &[PathBuf], out: &Path, o: &CompressOpts, p: &Progress, ctx: &egui::Context) -> Result<(), String> {
+fn sevenz_paths(srcs: &[PathBuf], out: &Path, o: &CompressOpts, p: &Progress, ctx: &crate::vfs::Ctx) -> Result<(), String> {
     use sevenz_rust2::{encoder_options::{AesEncoderOptions, Lzma2Options}, ArchiveWriter, EncoderConfiguration, EncoderMethod, Password};
     let f = File::create(out).map_err(|e| e.to_string())?;
     let mut w = ArchiveWriter::new(io::BufWriter::new(f)).map_err(|e| e.to_string())?;
@@ -204,7 +205,7 @@ fn sevenz_paths(srcs: &[PathBuf], out: &Path, o: &CompressOpts, p: &Progress, ct
     Ok(())
 }
 
-fn sz_tree<W: Write + io::Seek>(w: &mut sevenz_rust2::ArchiveWriter<W>, path: &Path, name: &str, p: &Progress, ctx: &egui::Context) -> Result<(), String> {
+fn sz_tree<W: Write + io::Seek>(w: &mut sevenz_rust2::ArchiveWriter<W>, path: &Path, name: &str, p: &Progress, ctx: &crate::vfs::Ctx) -> Result<(), String> {
     use sevenz_rust2::ArchiveEntry;
     if p.cancelled() {
         return Err(crate::i18n::t("cancelado").into());
@@ -241,7 +242,7 @@ fn add_tree<W: Write + io::Seek>(
     name: &str,
     opts: zip::write::FileOptions<'_, '_, ()>,
     p: &Progress,
-    ctx: &egui::Context,
+    ctx: &crate::vfs::Ctx,
     buf: &mut [u8],
 ) -> Result<(), String> {
     if p.cancelled() {
@@ -261,11 +262,17 @@ fn add_tree<W: Write + io::Seek>(
         zw.add_symlink(name, target.to_string_lossy().replace('\\', "/"), opts).map_err(|e| format!("{name}: {e}"))?;
         p.done.fetch_add(1, AO::Relaxed);
     } else if md.v_is_file() {
-        zw.start_file(name, zip_entry_opts(opts, md.len())).map_err(|e| e.to_string())?;
-        // archivo de un servidor SFTP: sin descargar sería un marcador vacío
+        // archivo de un servidor SFTP: sin descargar sería un marcador vacío (y su tamaño, el que
+        // decide si la entrada necesita ZIP64, es el del archivo ya descargado)
         crate::sftp::ensure_local_with(path, &p.cancel, &mut |_| {}).map_err(|e| format!("{name}: {e}"))?;
+        let len = fs::metadata(path).map(|m| m.len()).unwrap_or(md.len()).max(md.len());
+        zw.start_file(name, zip_entry_opts(opts, len)).map_err(|e| e.to_string())?;
         let mut f = File::open(path).map_err(|e| format!("{name}: {e}"))?;
         loop {
+            // un archivo grande no impide cancelar
+            if p.cancelled() {
+                return Err(crate::i18n::t("cancelado").into());
+            }
             let n = f.read(buf).map_err(|e| format!("{name}: {e}"))?;
             if n == 0 {
                 break;
@@ -283,10 +290,12 @@ fn add_tree<W: Write + io::Seek>(
 }
 
 /// Extrae `src` dentro de `dst` (carpeta ya creada). Devuelve los nombres de primer nivel.
-pub fn unzip_to(src: &Path, dst: &Path, p: &Progress, ctx: &egui::Context, pass: Option<&str>) -> Result<Vec<String>, String> {
+pub fn unzip_to(src: &Path, dst: &Path, p: &Progress, ctx: &crate::vfs::Ctx, pass: Option<&str>) -> Result<Vec<String>, String> {
     let f = File::open(src).map_err(|e| e.to_string())?;
     let mut ar = zip::ZipArchive::new(io::BufReader::new(f)).map_err(|e| e.to_string())?;
     p.total.store(ar.len() as u64, AO::Relaxed);
+    // un ZIP se cuenta por entradas, no por bytes
+    p.by_count.store(true, AO::Relaxed);
     fs::create_dir_all(dst).map_err(|e| e.to_string())?;
     let root = fs::canonicalize(dst).map_err(|e| e.to_string())?;
     let mut top: Vec<String> = Vec::new();
@@ -401,9 +410,10 @@ pub struct Stats {
 }
 
 pub fn spawn_stats(paths: Vec<PathBuf>, ctx: egui::Context) -> Arc<Stats> {
+    let ctx = crate::vfs::bg(&ctx);
     let st = Arc::new(Stats::default());
     let s = st.clone();
-    crate::vfs::thread::spawn(move || {
+    crate::vfs::spawn_bg(move || {
         let mut last = web_time::Instant::now();
         let mut stack = paths;
         while let Some(p) = stack.pop() {
@@ -468,14 +478,14 @@ pub fn stat_pending(st: &Arc<Search>, max: usize, ctx: &egui::Context) {
         st.statting.store(false, AO::Release);
         return;
     }
-    let (s, ctx) = (st.clone(), ctx.clone());
+    let (s, ctx) = (st.clone(), crate::vfs::bg(ctx));
     crate::vfs::thread::spawn(move || {
         let mut ents = Vec::with_capacity(batch.len());
         for p in &batch {
             if s.cancel.load(AO::Relaxed) {
                 break;
             }
-            if let Some(e) = crate::fsys::entry_from_path(p, p.to_string_lossy().into_owned()) {
+            if let Some(e) = crate::fsys::entry_from_path(p, p) {
                 ents.push(e);
             }
         }
@@ -549,9 +559,10 @@ pub fn pseudo_fs(p: &Path) -> bool {
 }
 
 pub fn spawn_search(roots: Vec<PathBuf>, needle: String, hidden: bool, ctx: egui::Context) -> Arc<Search> {
+    let ctx = crate::vfs::bg(&ctx);
     let st = Arc::new(Search::default());
     let s = st.clone();
-    crate::vfs::thread::spawn(move || {
+    crate::vfs::spawn_bg(move || {
         if live_search(&s, roots, &fold(&needle), hidden, &ctx) {
             s.done.store(true, AO::Release);
             ctx.request_repaint();
@@ -562,7 +573,7 @@ pub fn spawn_search(roots: Vec<PathBuf>, needle: String, hidden: bool, ctx: egui
 
 /// Recorre `roots` buscando `needle` (ya pasado por `fold`) y deja lo hallado en `s`.
 /// Devuelve `false` si se canceló (sin marcar `done`).
-pub(crate) fn live_search(s: &Search, roots: Vec<PathBuf>, needle: &str, hidden: bool, ctx: &egui::Context) -> bool {
+pub(crate) fn live_search(s: &Search, roots: Vec<PathBuf>, needle: &str, hidden: bool, ctx: &crate::vfs::Ctx) -> bool {
     let mut stack = roots;
     let mut last = web_time::Instant::now();
     let mut found = 0usize;
@@ -940,8 +951,9 @@ mod clip_impl {
     }
 }
 
-/// macOS: NSPasteboard a través de JavaScript for Automation (`osascript -l JavaScript`); el
-/// Finder no tiene «cortar» en el portapapeles, así que sólo se comparte la lista de archivos.
+/// macOS: NSPasteboard a través de JavaScript for Automation (`osascript -l JavaScript`). El Finder no
+/// tiene «cortar» en el portapapeles: el corte se marca con un tipo propio que sólo lee esta aplicación
+/// (para el Finder es una copia). Se llama siempre desde un hilo aparte (`spawn_io`).
 #[cfg(target_os = "macos")]
 mod clip_impl {
     use super::*;
@@ -952,8 +964,10 @@ mod clip_impl {
   var pb = $.NSPasteboard.generalPasteboard;
   pb.clearContents;
   var arr = $.NSMutableArray.alloc.init;
-  for (var i = 0; i < argv.length; i++) { arr.addObject($.NSURL.fileURLWithPath(argv[i])); }
-  return pb.writeObjects(arr) ? "ok" : "fail";
+  for (var i = 1; i < argv.length; i++) { arr.addObject($.NSURL.fileURLWithPath(argv[i])); }
+  if (!pb.writeObjects(arr)) { return "fail"; }
+  if (argv[0] === "cut") { pb.setStringForType($("1"), $("com.apexdesk.filebrowser.cut")); }
+  return "ok";
 }"#;
 
     const GET: &str = r#"function run(argv) {
@@ -961,19 +975,20 @@ mod clip_impl {
   var pb = $.NSPasteboard.generalPasteboard;
   var opts = $({ NSPasteboardURLReadingFileURLsOnlyKey: true });
   var urls = pb.readObjectsForClassesOptions($([$.NSURL]), opts);
-  var out = [];
+  var cut = pb.stringForType($("com.apexdesk.filebrowser.cut"));
+  var out = [cut && !cut.isNil() && ObjC.unwrap(cut) === "1" ? "cut" : "copy"];
   if (urls) { for (var i = 0; i < urls.count; i++) { out.push(ObjC.unwrap(urls.objectAtIndex(i).path)); } }
   return out.join("\n");
 }"#;
 
-    pub fn set_files(paths: &[PathBuf], _cut: bool) -> bool {
+    pub fn set_files(paths: &[PathBuf], cut: bool) -> bool {
         // sólo rutas absolutas: van como argumentos tras el guion y una que empezara por `-` se
         // tomaría por una opción de osascript
         if paths.is_empty() || paths.iter().any(|p| !p.is_absolute()) {
             return false;
         }
         Command::new("osascript")
-            .args(["-l", "JavaScript", "-e", SET])
+            .args(["-l", "JavaScript", "-e", SET, if cut { "cut" } else { "copy" }])
             .args(paths)
             .stdin(Stdio::null())
             .output()
@@ -990,16 +1005,14 @@ mod clip_impl {
         if !o.status.success() {
             return None;
         }
-        let v: Vec<PathBuf> = String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .map(|l| l.trim())
-            .filter(|l| !l.is_empty())
-            .map(PathBuf::from)
-            .collect();
+        let text = String::from_utf8_lossy(&o.stdout);
+        let mut lines = text.lines();
+        let cut = lines.next().map(str::trim) == Some("cut");
+        let v: Vec<PathBuf> = lines.map(|l| l.trim()).filter(|l| !l.is_empty()).map(PathBuf::from).collect();
         if v.is_empty() {
             None
         } else {
-            Some((v, false))
+            Some((v, cut))
         }
     }
 }
@@ -1017,6 +1030,57 @@ mod clip_impl {
 
 pub use clip_impl::{get_files as clip_get_files, set_files as clip_set_files};
 
+/// Windows: la lista de control de acceso (ACL) NTFS de `p`, legible (`icacls`, sin la última línea de
+/// resumen). `None` en los demás sistemas o si no se puede leer. Bloquea.
+pub fn read_acl(p: &Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let o = std::process::Command::new("icacls").arg(p).stdin(std::process::Stdio::null()).creation_flags(0x0800_0000).output().ok()?;
+        if !o.status.success() {
+            return None;
+        }
+        // icacls escribe en la página de códigos OEM: lo que no sea UTF-8 se muestra aproximado
+        let txt = String::from_utf8_lossy(&o.stdout);
+        let path = p.to_string_lossy();
+        let lines: Vec<String> = txt
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.strip_prefix(path.as_ref()).unwrap_or(l).trim().to_string())
+            .collect();
+        // la última línea es el resumen («Se procesaron correctamente 1 archivos…»)
+        let n = lines.len().saturating_sub(1);
+        let out = lines[..n].join("\n");
+        return (!out.is_empty()).then_some(out);
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = p;
+        None
+    }
+}
+
+/// Windows: abre las propiedades del sistema de `p` en la pestaña «Seguridad» (editor de ACL).
+pub fn open_security_tab(p: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn SHObjectProperties(hwnd: isize, kind: u32, name: *const u16, page: *const u16) -> i32;
+        }
+        let w: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+        let page: Vec<u16> = "Security".encode_utf16().chain(Some(0)).collect();
+        // SAFETY: cadenas anchas terminadas en NUL que viven durante la llamada; SHOP_FILEPATH = 2.
+        unsafe {
+            SHObjectProperties(0, 2, w.as_ptr(), page.as_ptr());
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = p;
+}
+
 // ---------------------------------------------------------------------------
 // Expulsar unidades (Windows)
 // ---------------------------------------------------------------------------
@@ -1031,7 +1095,7 @@ pub mod win_eject {
     use crate::i18n::{t, tf};
     use std::ffi::c_void;
     use std::path::Path;
-    use std::sync::Mutex;
+    use crate::vfs::sync::Mutex;
     use std::time::{Duration, Instant};
     use windows::core::GUID;
 

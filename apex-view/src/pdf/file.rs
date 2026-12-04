@@ -66,6 +66,8 @@ pub struct PageRef {
     pub bbox: [f64; 4],
     /// Clockwise rotation: 0, 90, 180 or 270.
     pub rotate: i64,
+    /// The page's object number (what destinations name it by).
+    pub id: Option<u32>,
 }
 
 /// A stream's bytes after its filters, and the image format that was left
@@ -556,7 +558,8 @@ impl<'a> PdfFile<'a> {
         if bbox[2] - bbox[0] < 1.0 || bbox[3] - bbox[1] < 1.0 {
             bbox = mb;
         }
-        out.push(PageRef { dict: d, resources: res, bbox, rotate: rotate.rem_euclid(360) / 90 * 90 });
+        let id = if let Obj::Ref(n, _) = node { Some(*n) } else { None };
+        out.push(PageRef { dict: d, resources: res, bbox, rotate: rotate.rem_euclid(360) / 90 * 90, id });
     }
 
     /// The page's content streams, decoded and joined.

@@ -40,6 +40,8 @@ mod xls;
 mod ppt;
 #[cfg(any(feature = "doc", feature = "xls", feature = "ppt"))]
 mod ole;
+#[cfg(all(feature = "pdf", feature = "ooxml", any(feature = "doc", feature = "xls", feature = "ppt")))]
+mod office_crypt;
 #[cfg(feature = "ooxml")]
 mod draw;
 #[cfg(feature = "ooxml")]
@@ -67,6 +69,33 @@ pub use error::Error;
 pub use fonts::Fonts;
 pub use limits::Limits;
 pub use text::TextRun;
+
+/// An entry of a document's outline (a PDF's bookmarks).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutlineItem {
+    /// Nesting: 0 for the top entries.
+    pub level: u32,
+    pub title: String,
+    /// The page it goes to, if it goes to one of this document's.
+    pub page: Option<usize>,
+}
+
+/// Where a link goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkTarget {
+    /// A page of this document.
+    Page(usize),
+    /// A web address (`http`, `https` or `mailto` only).
+    Uri(String),
+}
+
+/// A link on a page: its box in fractions of the page as shown (x0, y0,
+/// x1, y1 from the top left) and where it goes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    pub rect: [f32; 4],
+    pub target: LinkTarget,
+}
 
 /// A page drawn: `width` × `height` pixels, RGBA8 row by row, opaque.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,35 +163,72 @@ impl Document {
         Document::open_with(data, Limits::default(), Fonts::system())
     }
 
-    pub fn open_path_with(path: &Path, limits: Limits, fonts: Fonts) -> Result<Document, Error> {
-        use std::io::Read;
-        // Se lee con tope, no según `metadata`: el fichero puede crecer
-        // entre medias, y uno especial (una FIFO, /dev/zero) no tiene tamaño.
-        let file = std::fs::File::open(path)?;
-        let len = file.metadata()?.len();
-        if len > limits.max_file_bytes {
-            return Err(Error::TooLarge);
-        }
-        let mut data = Vec::with_capacity(len as usize);
-        file.take(limits.max_file_bytes.saturating_add(1)).read_to_end(&mut data)?;
-        if data.len() as u64 > limits.max_file_bytes {
-            return Err(Error::TooLarge);
-        }
-        Document::open_with(data, limits, fonts)
+    /// Like [`Document::open_path_with`], with the password of a protected PDF.
+    pub fn open_path_with_password(path: &Path, limits: Limits, fonts: Fonts, password: &str) -> Result<Document, Error> {
+        let data = read_capped(path, &limits)?;
+        Document::open_inner(data, limits, fonts, Some(password))
     }
 
+    pub fn open_path_with(path: &Path, limits: Limits, fonts: Fonts) -> Result<Document, Error> {
+        let data = read_capped(path, &limits)?;
+        Document::open_with(data, limits, fonts)
+    }
+}
+
+/// The bytes of the file at `path`, up to the limit of the file size.
+fn read_capped(path: &Path, limits: &Limits) -> Result<Vec<u8>, Error> {
+    use std::io::Read;
+    // Se lee con tope, no según `metadata`: el fichero puede crecer
+    // entre medias, y uno especial (una FIFO, /dev/zero) no tiene tamaño.
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len > limits.max_file_bytes {
+        return Err(Error::TooLarge);
+    }
+    let mut data = Vec::with_capacity(len as usize);
+    file.take(limits.max_file_bytes.saturating_add(1)).read_to_end(&mut data)?;
+    if data.len() as u64 > limits.max_file_bytes {
+        return Err(Error::TooLarge);
+    }
+    Ok(data)
+}
+
+impl Document {
     /// Opens a document from its bytes. `fonts` can be shared by every
     /// document opened (the system's fonts are looked up once).
     pub fn open_with(data: Vec<u8>, limits: Limits, fonts: Fonts) -> Result<Document, Error> {
+        Document::open_inner(data, limits, fonts, None)
+    }
+
+    /// Like [`Document::open_with`], with the password of a protected PDF.
+    /// A wrong one gives [`Error::WrongPassword`]. Other formats ignore it.
+    pub fn open_with_password(data: Vec<u8>, limits: Limits, fonts: Fonts, password: &str) -> Result<Document, Error> {
+        Document::open_inner(data, limits, fonts, Some(password))
+    }
+
+    fn open_inner(data: Vec<u8>, limits: Limits, fonts: Fonts, password: Option<&str>) -> Result<Document, Error> {
         if data.len() as u64 > limits.max_file_bytes {
             return Err(Error::TooLarge);
         }
-        if encrypted_package(&data) {
+        let _ = password;
+        // A password-protected Office file: with the password, its package
+        // is decrypted and read as usual.
+        let data = if encrypted_package(&data) {
+            #[cfg(all(feature = "pdf", feature = "ooxml", any(feature = "doc", feature = "xls", feature = "ppt")))]
+            {
+                match password {
+                    Some(pw) => office_crypt::decrypt(&data, pw, &limits)?,
+                    None => return Err(Error::Encrypted),
+                }
+            }
+            #[cfg(not(all(feature = "pdf", feature = "ooxml", any(feature = "doc", feature = "xls", feature = "ppt"))))]
             return Err(Error::Encrypted);
-        }
+        } else {
+            data
+        };
         let inner = match sniff_with(&data, &limits) {
             #[cfg(feature = "pdf")]
-            Some(Format::Pdf) => Inner::Pdf(pdf::Doc::open(data, &limits)?),
+            Some(Format::Pdf) => Inner::Pdf(pdf::Doc::open(data, &limits, password)?),
             #[cfg(feature = "docx")]
             Some(Format::Docx) => Inner::Docx(docx::Doc::open(data, &limits, &fonts)?),
             #[cfg(feature = "xlsx")]
@@ -231,6 +297,59 @@ impl Document {
             Inner::Ppt(d) => d.page_count(),
             #[cfg(feature = "odp")]
             Inner::Odp(d) => d.page_count(),
+        }
+    }
+
+    /// The name of page `n` when it has one: a spreadsheet's sheet (its
+    /// tab). None for other documents and sheets without a known name.
+    /// The document's outline (PDF bookmarks); empty when it has none.
+    pub fn outline(&self) -> Vec<OutlineItem> {
+        match &self.inner {
+            #[cfg(feature = "pdf")]
+            Inner::Pdf(d) => d.outline(),
+            #[allow(unreachable_patterns)]
+            _ => Vec::new(),
+        }
+    }
+
+    /// The links on page `n` (PDF).
+    pub fn page_links(&self, n: usize) -> Vec<Link> {
+        let _ = n;
+        match &self.inner {
+            #[cfg(feature = "pdf")]
+            Inner::Pdf(d) => d.links(n),
+            #[allow(unreachable_patterns)]
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn page_name(&self, n: usize) -> Option<String> {
+        match &self.inner {
+            #[cfg(feature = "xlsx")]
+            Inner::Xlsx(d) => d.page_name(n),
+            #[cfg(feature = "ods")]
+            Inner::Ods(d) => d.page_name(n),
+            _ => {
+                let _ = n;
+                None
+            }
+        }
+    }
+
+    /// Whether page `n` is a sheet cut to the rows and columns that are
+    /// drawn (it has more cells than it shows).
+    pub fn page_clipped(&mut self, n: usize) -> bool {
+        if self.check_page(n).is_err() {
+            return false;
+        }
+        match &mut self.inner {
+            #[cfg(feature = "xlsx")]
+            Inner::Xlsx(d) => d.clipped(n),
+            #[cfg(feature = "ods")]
+            Inner::Ods(d) => d.clipped(n),
+            #[cfg(feature = "xls")]
+            Inner::Xls(d) => d.clipped(n),
+            _ => false,
         }
     }
 

@@ -467,7 +467,21 @@ fn op(ctx: &Ctx, req: &Req) -> Result<(), Fail> {
             let (r1, d1, n1) = parent_and_name(ctx, &p)?;
             let (r2, d2, n2) = parent_and_name(ctx, to)?;
             if r1.name != r2.name {
-                return Err(Fail(400, "other_root"));
+                // otra raíz (puede ser otro disco: no vale renombrar). Un archivo se copia y luego se
+                // borra el original; una carpeta entera no (el cliente la copia por partes)
+                let src = d1.join(n1);
+                let md = fs::symlink_metadata(&src).map_err(|e| status_of(&e))?;
+                if !md.is_file() {
+                    return Err(Fail(400, "other_root"));
+                }
+                copy(ctx, &p, to)?;
+                return match fs::remove_file(&src) {
+                    Ok(()) => {
+                        eprintln!("[escritura] {name} {} → {}", p.join("/"), to.join("/"));
+                        Ok(())
+                    }
+                    Err(e) => Err(status_of(&e).into()),
+                };
             }
             let (src, dst) = (d1.join(n1), d2.join(n2));
             let md = fs::symlink_metadata(&src).map_err(|e| status_of(&e))?;
@@ -477,7 +491,8 @@ fn op(ctx: &Ctx, req: &Req) -> Result<(), Fail> {
                 return Err(Fail(409, "symlink"));
             }
             if md.is_dir() {
-                check_tree(&src, !ctx.hidden, true)?;
+                // mover no destruye lo oculto (va con su carpeta): sólo se miran enlaces y topes
+                check_tree(&src, false, true)?;
             }
             // nunca se pisa nada: solo un cambio de mayúsculas puede «existir» ya en el destino, y solo si
             // es el mismo archivo
@@ -559,7 +574,11 @@ fn check_tree(dir: &Path, hidden: bool, links: bool) -> Result<(), Fail> {
         for e in rd {
             let e = e.map_err(|_| unreadable())?;
             budget = budget.checked_sub(1).ok_or(Fail(409, "too_big"))?;
-            if hidden && e.file_name().to_string_lossy().starts_with('.') {
+            // la basura que dejan los sistemas (.DS_Store, «._x» de macOS, .directory de KDE) no cuenta:
+            // con ella casi ninguna carpeta copiada de un Mac se podría borrar
+            let n = e.file_name().to_string_lossy().into_owned();
+            let junk = n == ".DS_Store" || n == ".directory" || n == ".localized" || (n.starts_with("._") && t_is_file(&e));
+            if hidden && n.starts_with('.') && !junk {
                 return Err(Fail(409, "hidden"));
             }
             let t = e.file_type().map_err(|_| unreadable())?;
@@ -575,6 +594,10 @@ fn check_tree(dir: &Path, hidden: bool, links: bool) -> Result<(), Fail> {
         }
     }
     Ok(())
+}
+
+fn t_is_file(e: &fs::DirEntry) -> bool {
+    e.file_type().is_ok_and(|t| t.is_file())
 }
 
 /// `remove_dir_all` en un hilo con pila holgada: su recursión no cabe en los 512 KiB de un manejador
@@ -641,10 +664,8 @@ fn copy(ctx: &Ctx, from: &[String], to: &[String]) -> Result<(), Fail> {
     if md.len() > ctx.max_upload {
         return Err(413.into());
     }
-    let (r2, d2, n2) = parent_and_name(ctx, to)?;
-    if r1.name != r2.name {
-        return Err(Fail(400, "other_root"));
-    }
+    // a otra raíz también: se escribe en un temporal de la carpeta de destino (ya fijada) y se renombra
+    let (_r2, d2, n2) = parent_and_name(ctx, to)?;
     let dst = d2.join(n2);
     if fs::symlink_metadata(&dst).is_ok() {
         return Err(Fail(409, "exists"));
@@ -709,6 +730,7 @@ mod tests {
         for (k, v) in headers {
             h.push_str(&format!("{k}: {v}\r\n"));
         }
+        h.push_str("Connection: close\r\n");
         if method == "PUT" || method == "POST" {
             h.push_str(&format!("Content-Length: {}\r\n", body.len()));
         }
@@ -880,16 +902,49 @@ mod tests {
     }
 
     #[test]
+    fn copiar_y_mover_archivos_entre_raices() {
+        let dir = std::env::temp_dir().join(format!("fbs_r_{}_{}", std::process::id(), crate::write::rand_hex().unwrap()));
+        std::fs::create_dir_all(dir.join("uno/d")).unwrap();
+        std::fs::create_dir_all(dir.join("dos")).unwrap();
+        std::fs::write(dir.join("uno/a.txt"), "A").unwrap();
+        std::fs::write(dir.join("uno/b.txt"), "B").unwrap();
+        let canon = |p: &str| std::fs::canonicalize(dir.join(p)).unwrap();
+        let roots = vec![Root { name: "uno".into(), path: canon("uno") }, Root { name: "dos".into(), path: canon("dos") }];
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let ctx = Ctx::new(roots, "tok".into(), false, true, 1 << 20, None);
+        std::thread::spawn(move || serve(l, Arc::new(ctx), 16));
+        let s = Srv { port, dir: dir.clone() };
+        assert_eq!(op(&s, "op=cp&p=uno/a.txt&to=dos/a.txt"), 200);
+        assert_eq!(std::fs::read_to_string(dir.join("dos/a.txt")).unwrap(), "A");
+        assert!(dir.join("uno/a.txt").exists());
+        assert_eq!(op(&s, "op=mv&p=uno/b.txt&to=dos/b.txt"), 200);
+        assert_eq!(std::fs::read_to_string(dir.join("dos/b.txt")).unwrap(), "B");
+        assert!(!dir.join("uno/b.txt").exists());
+        // sin pisar nada, y una carpeta entera no
+        assert_eq!(op(&s, "op=mv&p=uno/a.txt&to=dos/a.txt"), 409);
+        assert!(dir.join("uno/a.txt").exists());
+        assert_eq!(op(&s, "op=mv&p=uno/d&to=dos/d"), 400);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn lo_oculto_no_se_arrastra_al_borrar_ni_mover() {
         let s = start(true, 1 << 20);
         std::fs::create_dir_all(s.dir.join("raiz/d/x/.git")).unwrap();
         std::fs::write(s.dir.join("raiz/d/x/.git/config"), "c").unwrap();
         assert_eq!(op(&s, "op=rmrf&p=raiz/d"), 409);
-        assert_eq!(op(&s, "op=mv&p=raiz/d&to=raiz/e"), 409);
         assert!(s.dir.join("raiz/d/x/.git/config").exists());
-        // sin nada oculto sí se puede
+        // mover sí: lo oculto va con su carpeta, no se pierde
+        assert_eq!(op(&s, "op=mv&p=raiz/d&to=raiz/e"), 200);
+        assert!(s.dir.join("raiz/e/x/.git/config").exists());
+        assert_eq!(op(&s, "op=rmrf&p=raiz/e"), 409);
+        // sin nada oculto sí se puede borrar; la basura del sistema (.DS_Store, «._x») no cuenta
         std::fs::create_dir_all(s.dir.join("raiz/limpia/y")).unwrap();
+        std::fs::write(s.dir.join("raiz/limpia/.DS_Store"), "x").unwrap();
+        std::fs::write(s.dir.join("raiz/limpia/y/._foto.jpg"), "x").unwrap();
         assert_eq!(op(&s, "op=rmrf&p=raiz/limpia"), 200);
+        assert!(!s.dir.join("raiz/limpia").exists());
         let _ = std::fs::remove_dir_all(&s.dir);
     }
 

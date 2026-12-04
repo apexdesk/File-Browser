@@ -6,7 +6,7 @@ use crate::markup::{self, Tok};
 use crate::theme::Pal;
 use crate::thumbs::Decoded;
 use egui::text::{LayoutJob, TextFormat};
-use egui::{pos2, vec2, Color32, FontId, Galley, Rect, Stroke};
+use egui::{pos2, vec2, Color32, FontId, Galley, Pos2, Rect, Stroke};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -23,6 +23,10 @@ pub struct Span {
     pub code: bool,
     pub link: bool,
     pub strike: bool,
+    /// destino del enlace (o, en una imagen de Markdown, su ruta)
+    pub url: Option<String>,
+    /// marcador de una imagen de Markdown (`![alt](ruta)`) que aún no se ha cargado
+    pub image: bool,
 }
 
 pub enum Block {
@@ -42,6 +46,10 @@ pub struct Rich {
     pub images: Vec<Decoded>,
     pub meta: Vec<(String, String)>,
     pub truncated: bool,
+    /// capítulos de un libro: título, primer bloque y archivo del paquete (para sus enlaces internos)
+    pub chapters: Vec<(String, usize, String)>,
+    /// carpeta del Markdown, para sus enlaces relativos
+    pub base: Option<std::path::PathBuf>,
 }
 
 // ---------------------------------------------------------------------------
@@ -64,7 +72,7 @@ fn inline_d(s: &str, depth: u32) -> Vec<Span> {
     let mut buf = String::new();
     let flush = |buf: &mut String, out: &mut Vec<Span>, b: bool, i: bool, st: bool, l: bool, code: bool| {
         if !buf.is_empty() {
-            out.push(Span { text: std::mem::take(buf), bold: b, italic: i, code, link: l, strike: st });
+            out.push(Span { text: std::mem::take(buf), bold: b, italic: i, code, link: l, strike: st, ..Default::default() });
         }
     };
     let alnum = |ch: Option<&char>| ch.map(|c| c.is_alphanumeric()).unwrap_or(false);
@@ -82,7 +90,7 @@ fn inline_d(s: &str, depth: u32) -> Vec<Span> {
                 if let Some(j) = close {
                     flush(&mut buf, &mut out, bold, ital, strike, link, false);
                     let t: String = c[i + n..j].iter().collect();
-                    out.push(Span { text: t.trim().to_string(), bold, italic: ital, code: true, link, strike });
+                    out.push(Span { text: t.trim().to_string(), bold, italic: ital, code: true, link, strike, url: None, image: false });
                     i = j + n;
                 } else {
                     buf.extend(std::iter::repeat('`').take(n));
@@ -146,11 +154,16 @@ fn inline_d(s: &str, depth: u32) -> Vec<Span> {
                     if let Some(end) = (cl + 2..c.len()).find(|&j| c[j] == ')') {
                         flush(&mut buf, &mut out, bold, ital, strike, link, false);
                         let label: String = c[open + 1..cl].iter().collect();
+                        // destino: sin el título opcional («url "título"») ni los <> que lo rodean
+                        let dest: String = c[cl + 2..end].iter().collect();
+                        let dest = dest.trim().split_whitespace().next().unwrap_or("").trim_matches(['<', '>']).to_string();
+                        let url = (!dest.is_empty()).then_some(dest);
                         if is_img {
-                            out.push(Span { text: format!("[{}]", if label.is_empty() { "imagen" } else { &label }), italic: true, ..Default::default() });
+                            out.push(Span { text: format!("[{}]", if label.is_empty() { "imagen" } else { &label }), italic: true, image: url.is_some(), url, ..Default::default() });
                         } else {
                             for mut sp in inline_d(&label, depth + 1) {
                                 sp.link = true;
+                                sp.url = url.clone();
                                 out.push(sp);
                             }
                         }
@@ -167,7 +180,7 @@ fn inline_d(s: &str, depth: u32) -> Vec<Span> {
                     let inner: String = c[i + 1..j].iter().collect();
                     if inner.starts_with("http://") || inner.starts_with("https://") || inner.starts_with("mailto:") {
                         flush(&mut buf, &mut out, bold, ital, strike, link, false);
-                        out.push(Span { text: inner, link: true, ..Default::default() });
+                        out.push(Span { url: Some(inner.clone()), text: inner, link: true, ..Default::default() });
                         i = j + 1;
                         continue;
                     }
@@ -251,6 +264,60 @@ fn list_item(l: &str) -> Option<(usize, String, &str)> {
         return Some((ind, format!("{}.", &t[..d]), &t[d + 2..]));
     }
     None
+}
+
+/// Markdown del archivo de la carpeta `dir`: además, sus imágenes locales (rutas relativas a
+/// ella) se muestran, y sus enlaces relativos se abren desde ahí.
+pub fn markdown_at(text: &str, dir: &Path) -> Rich {
+    let mut r = markdown(text);
+    r.base = Some(dir.to_path_buf());
+    let mut img_bytes = 0usize;
+    let blocks = std::mem::take(&mut r.blocks);
+    for b in blocks {
+        let Block::Para(spans) = b else {
+            r.blocks.push(b);
+            continue;
+        };
+        if !spans.iter().any(|s| s.image) {
+            r.blocks.push(Block::Para(spans));
+            continue;
+        }
+        // el párrafo se parte en torno a cada imagen que se pueda cargar
+        let mut cur: Vec<Span> = Vec::new();
+        for sp in spans {
+            let img = if sp.image && img_bytes < MAX_IMG_BYTES { sp.url.as_deref().and_then(|u| local_image(dir, u)) } else { None };
+            match img {
+                Some(d) => {
+                    if cur.iter().any(|s| !s.text.trim().is_empty()) {
+                        r.blocks.push(Block::Para(std::mem::take(&mut cur)));
+                    }
+                    cur.clear();
+                    img_bytes += d.rgba.len();
+                    r.images.push(d);
+                    r.blocks.push(Block::Image(r.images.len() - 1));
+                }
+                None => cur.push(sp),
+            }
+        }
+        if cur.iter().any(|s| !s.text.trim().is_empty()) {
+            r.blocks.push(Block::Para(cur));
+        }
+    }
+    r
+}
+
+/// Imagen local de un Markdown (`![](ruta)` relativa a su carpeta); nada para las de la red.
+fn local_image(dir: &Path, url: &str) -> Option<Decoded> {
+    if url.contains("://") || url.starts_with("data:") {
+        return None;
+    }
+    let rel = url.split(['#', '?']).next().unwrap_or("").replace("%20", " ");
+    let p = if Path::new(&rel).is_absolute() { std::path::PathBuf::from(&rel) } else { dir.join(&rel) };
+    if crate::vfs::fs::metadata(&p).map(|m| !m.v_is_file() || m.len() > 32 << 20).unwrap_or(true) {
+        return None;
+    }
+    let d = crate::comic::decode_bytes(crate::vfs::fs::read(&p).ok()?, 900)?;
+    (d.w >= 2 && d.h >= 2).then_some(d)
 }
 
 pub fn markdown(text: &str) -> Rich {
@@ -395,6 +462,8 @@ struct HtmlCx<'a> {
     ital: u32,
     code: u32,
     link: u32,
+    /// destinos de los enlaces abiertos (`<a href>`), ya resueltos dentro del paquete
+    hrefs: Vec<Option<String>>,
     pre: bool,
     heading: u8,
     quote: u32,
@@ -430,9 +499,10 @@ impl HtmlCx<'_> {
             return;
         }
         self.chars += t.len();
-        let sp = Span { text: t, bold: self.bold > 0 || self.heading > 0, italic: self.ital > 0, code: self.code > 0, link: self.link > 0, strike: false };
+        let url = if self.link > 0 { self.hrefs.last().cloned().flatten() } else { None };
+        let sp = Span { text: t, bold: self.bold > 0 || self.heading > 0, italic: self.ital > 0, code: self.code > 0, link: self.link > 0, url, ..Default::default() };
         match self.spans.last_mut() {
-            Some(l) if l.bold == sp.bold && l.italic == sp.italic && l.code == sp.code && l.link == sp.link => l.text.push_str(&sp.text),
+            Some(l) if l.bold == sp.bold && l.italic == sp.italic && l.code == sp.code && l.link == sp.link && l.url == sp.url => l.text.push_str(&sp.text),
             _ => self.spans.push(sp),
         }
     }
@@ -511,6 +581,7 @@ fn html_into(out: &mut Rich, html: &str, base: &str, read: &mut dyn FnMut(&str) 
         ital: 0,
         code: 0,
         link: 0,
+        hrefs: Vec::new(),
         pre: false,
         heading: 0,
         quote: 0,
@@ -593,7 +664,13 @@ fn html_into(out: &mut Rich, html: &str, base: &str, read: &mut dyn FnMut(&str) 
                     "b" | "strong" => cx.bold += 1,
                     "i" | "em" | "cite" => cx.ital += 1,
                     "code" | "tt" | "kbd" | "samp" => cx.code += 1,
-                    "a" => cx.link += 1,
+                    "a" if !empty => {
+                        cx.link += 1;
+                        // externo tal cual; interno, resuelto respecto al capítulo (con su #ancla fuera)
+                        let href = markup::attr(&attrs, "href").map(|h| h.to_string()).filter(|h| !h.is_empty());
+                        let href = href.map(|h| if h.contains("://") || h.starts_with("mailto:") || h.starts_with('#') { h } else { resolve(&cx.base, &h) });
+                        cx.hrefs.push(href);
+                    }
                     _ => {}
                 }
             }
@@ -622,7 +699,10 @@ fn html_into(out: &mut Rich, html: &str, base: &str, read: &mut dyn FnMut(&str) 
                     "b" | "strong" => cx.bold = cx.bold.saturating_sub(1),
                     "i" | "em" | "cite" => cx.ital = cx.ital.saturating_sub(1),
                     "code" | "tt" | "kbd" | "samp" => cx.code = cx.code.saturating_sub(1),
-                    "a" => cx.link = cx.link.saturating_sub(1),
+                    "a" => {
+                        cx.link = cx.link.saturating_sub(1);
+                        cx.hrefs.pop();
+                    }
                     _ => {}
                 }
             }
@@ -754,6 +834,17 @@ pub fn epub(path: &Path) -> Result<Rich, String> {
         let pkg_ref = &mut pkg;
         html_into(&mut r, &html, &item.1, &mut |p| pkg_ref.read(p), &mut img_bytes);
         if r.blocks.len() > before {
+            // capítulo: su primer encabezado, o el nombre del archivo
+            let title = r.blocks[before..]
+                .iter()
+                .find_map(|b| match b {
+                    Block::Heading(_, sp) => Some(sp.iter().map(|s| s.text.as_str()).collect::<String>()),
+                    _ => None,
+                })
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| item.1.rsplit('/').next().unwrap_or(&item.1).rsplit_once('.').map(|x| x.0.to_string()).unwrap_or_else(|| item.1.clone()));
+            let title: String = title.chars().take(80).collect();
+            r.chapters.push((title, before, item.1.clone()));
             r.blocks.push(Block::Rule);
         }
         if r.truncated {
@@ -771,7 +862,8 @@ pub fn epub(path: &Path) -> Result<Rich, String> {
 // ---------------------------------------------------------------------------
 
 enum Item {
-    Text { galley: Arc<Galley>, x: f32, marker: Option<Arc<Galley>>, deco: Deco },
+    /// `links`: tramos de caracteres (desde, hasta) del texto que son enlaces, con su destino
+    Text { galley: Arc<Galley>, x: f32, marker: Option<Arc<Galley>>, deco: Deco, links: Vec<(usize, usize, String)> },
     Rule,
     Image { idx: usize, size: egui::Vec2 },
     Table { cells: Vec<Vec<Arc<Galley>>>, cols: Vec<f32>, row_h: f32 },
@@ -791,6 +883,46 @@ struct Layout {
     total: f32,
     /// se agotó el presupuesto de maquetación y el final no se muestra
     cut: bool,
+    /// maquetación por tramos (unos milisegundos por fotograma): siguiente bloque, altura hasta
+    /// ahí y presupuesto que queda; `done` cuando ya no hay más
+    next: usize,
+    y: f32,
+    left: usize,
+    done: bool,
+    /// altura a la que empieza cada bloque ya maquetado (para ir a un capítulo)
+    block_y: Vec<f32>,
+}
+
+/// Tramos de caracteres de `spans` que son enlaces, con su destino.
+fn span_links(spans: &[Span]) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    for sp in spans {
+        let n = sp.text.chars().count();
+        if let Some(u) = sp.url.as_ref().filter(|_| sp.link) {
+            out.push((at, at + n, u.clone()));
+        }
+        at += n;
+    }
+    out
+}
+
+/// Rectángulos (uno por línea) que ocupan los caracteres `a..b` de `g`, relativos a su origen.
+fn char_rects(g: &Galley, a: usize, b: usize) -> Vec<Rect> {
+    use egui::text::CCursor;
+    let mut out: Vec<Rect> = Vec::new();
+    let mut i = a;
+    while i < b {
+        let p0 = g.pos_from_cursor(CCursor::new(i));
+        let p1 = g.pos_from_cursor(CCursor::new(i + 1));
+        let r = if (p1.top() - p0.top()).abs() < 0.5 { Rect::from_min_max(p0.min, pos2(p1.max.x, p0.max.y)) } else { Rect::from_min_max(p0.min, pos2(p0.max.x + 4.0, p0.max.y)) };
+        match out.last_mut() {
+            Some(l) if (l.top() - r.top()).abs() < 0.5 => *l = l.union(r),
+            _ => out.push(r),
+        }
+        i += 1;
+    }
+    out
 }
 
 /// Presupuesto de maquetación en el hilo de la interfaz: letras más ~20 por cada trozo de texto.
@@ -860,12 +992,121 @@ pub struct RichView {
     pub scroll: f32,
     /// posición (fracción del total) que se aplica al maquetar
     want_frac: Option<f32>,
+    /// selección: (elemento, carácter) donde empezó y donde está
+    sel: Option<((usize, usize), (usize, usize))>,
+    /// se está arrastrando para seleccionar (y desde dónde se pulsó)
+    press: Option<Pos2>,
+    /// búsqueda: texto, coincidencias (elemento, desde, hasta), la actual y para cuántos elementos se calculó
+    query: String,
+    hits: Vec<(usize, usize, usize)>,
+    pub hit: usize,
+    hits_for: usize,
+    jump: bool,
+    /// lista de capítulos abierta; capítulo al que ir cuando esté maquetado
+    chapters_open: bool,
+    want_block: Option<usize>,
 }
 
 impl RichView {
     pub fn new(rich: Rich) -> RichView {
         let n = rich.images.len();
-        RichView { rich, tex: (0..n).map(|_| None).collect(), layout: None, scroll: 0.0, want_frac: None }
+        RichView {
+            rich,
+            tex: (0..n).map(|_| None).collect(),
+            layout: None,
+            scroll: 0.0,
+            want_frac: None,
+            sel: None,
+            press: None,
+            query: String::new(),
+            hits: Vec::new(),
+            hit: 0,
+            hits_for: usize::MAX,
+            jump: false,
+            chapters_open: false,
+            want_block: None,
+        }
+    }
+
+    /// ¿Hay texto seleccionado?
+    pub fn has_sel(&self) -> bool {
+        self.sel.is_some_and(|(a, b)| a != b)
+    }
+
+    /// Busca `q` (sin distinguir mayúsculas) y salta a la primera coincidencia.
+    pub fn search(&mut self, q: &str) {
+        self.query = q.to_lowercase();
+        self.hits_for = usize::MAX;
+        self.hit = 0;
+        self.jump = true;
+    }
+
+    /// Coincidencia siguiente (+1) o anterior (−1).
+    pub fn step_hit(&mut self, d: isize) {
+        if !self.hits.is_empty() {
+            self.hit = (self.hit as isize + d).rem_euclid(self.hits.len() as isize) as usize;
+            self.jump = true;
+        }
+    }
+
+    /// (actual, total, terminado) para el cuadro de búsqueda.
+    pub fn hit_info(&self) -> (usize, usize, bool) {
+        (self.hit, self.hits.len(), self.layout.as_ref().is_none_or(|l| l.done))
+    }
+
+    pub fn clear_search(&mut self) {
+        self.query.clear();
+        self.hits.clear();
+    }
+
+    fn find_hits(&mut self) {
+        let Some(lay) = &self.layout else { return };
+        if self.hits_for == lay.items.len() {
+            return;
+        }
+        self.hits_for = lay.items.len();
+        self.hits.clear();
+        if self.query.is_empty() {
+            return;
+        }
+        let q: Vec<char> = self.query.chars().collect();
+        for (k, (_, _, it)) in lay.items.iter().enumerate() {
+            let Item::Text { galley, .. } = it else { continue };
+            // en minúsculas letra a letra, para que los índices sigan siendo los del texto
+            let t: Vec<char> = galley.text().chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect();
+            let mut i = 0;
+            while i + q.len() <= t.len() {
+                if t[i..i + q.len()] == q[..] {
+                    self.hits.push((k, i, i + q.len()));
+                    i += q.len();
+                } else {
+                    i += 1;
+                }
+                if self.hits.len() >= 5000 {
+                    return;
+                }
+            }
+        }
+        self.hit = self.hit.min(self.hits.len().saturating_sub(1));
+    }
+
+    /// El texto seleccionado.
+    fn sel_text(&self) -> String {
+        let (Some((a, b)), Some(lay)) = (self.sel, &self.layout) else { return String::new() };
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
+        let mut out = String::new();
+        for k in a.0..=b.0.min(lay.items.len().saturating_sub(1)) {
+            if let Some((_, _, Item::Text { galley, .. })) = lay.items.get(k) {
+                let from = if k == a.0 { a.1 } else { 0 };
+                let to = if k == b.0 { b.1 } else { usize::MAX };
+                let part: String = galley.text().chars().skip(from).take(to.saturating_sub(from)).collect();
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&part);
+            }
+        }
+        out
     }
 
     /// Fracción del documento que queda por encima de lo visible.
@@ -880,9 +1121,21 @@ impl RichView {
 
     fn build(&self, p: &egui::Painter, width: f32, pal: &Pal) -> Layout {
         let dark = pal.bg.r() < 128;
+        let mut lay = Layout { width, dark, items: Vec::new(), total: 32.0, cut: false, next: 0, y: 12.0, left: LAYOUT_BUDGET, done: false, block_y: Vec::new() };
+        self.extend(&mut lay, p, pal, web_time::Instant::now() + std::time::Duration::from_millis(12));
+        lay
+    }
+
+    /// Sigue maquetando `lay` hasta `until` (o hasta el final): un documento largo no congela la
+    /// interfaz; lo que falta se hace en los fotogramas siguientes.
+    fn extend(&self, lay: &mut Layout, p: &egui::Painter, pal: &Pal, until: web_time::Instant) {
+        if lay.done {
+            return;
+        }
+        let width = lay.width;
+        let mut items = std::mem::take(&mut lay.items);
+        let mut y = lay.y;
         let body = pal.text.gamma_multiply(0.9);
-        let mut items: Vec<(f32, f32, Item)> = Vec::new();
-        let mut y = 12.0f32;
         let fmt = |size: f32, sp: &Span, base: Color32| -> TextFormat {
             let mut f = TextFormat::simple(if sp.code { FontId::monospace(size * 0.92) } else { FontId::proportional(size) }, if sp.bold { pal.text } else { base });
             f.italics = sp.italic;
@@ -907,12 +1160,20 @@ impl RichView {
             j
         };
         // un documento enorme se maqueta sólo hasta agotar el presupuesto (todo esto va en el hilo de la interfaz)
-        let (mut left, mut cut) = (LAYOUT_BUDGET, false);
-        for b in &self.rich.blocks {
+        let (mut left, mut cut) = (lay.left, lay.cut);
+        let mut k = lay.next;
+        let mut finished = true;
+        while let Some(b) = self.rich.blocks.get(k) {
             if cut || left == 0 {
                 cut = true;
                 break;
             }
+            if k > lay.next && web_time::Instant::now() > until {
+                finished = false;
+                break;
+            }
+            lay.block_y.push(y);
+            k += 1;
             match b {
                 Block::Heading(l, spans) => {
                     let size = [28.0, 24.0, 20.0, 17.5, 16.0, 15.0][(*l as usize).clamp(1, 6) - 1];
@@ -920,7 +1181,7 @@ impl RichView {
                     let spans = budget_spans(spans, &mut left, &mut cut);
                     let g = p.layout_job(job(&spans, size, pal.text, width));
                     let h = g.size().y;
-                    items.push((y, h, Item::Text { galley: g, x: 0.0, marker: None, deco: Deco::None }));
+                    items.push((y, h, Item::Text { galley: g, x: 0.0, marker: None, deco: Deco::None, links: span_links(&spans) }));
                     y += h + 8.0;
                     if *l <= 2 {
                         items.push((y - 4.0, 1.0, Item::Rule));
@@ -931,14 +1192,14 @@ impl RichView {
                     let spans = budget_spans(spans, &mut left, &mut cut);
                     let g = p.layout_job(job(&spans, 15.0, body, width));
                     let h = g.size().y;
-                    items.push((y, h, Item::Text { galley: g, x: 0.0, marker: None, deco: Deco::None }));
+                    items.push((y, h, Item::Text { galley: g, x: 0.0, marker: None, deco: Deco::None, links: span_links(&spans) }));
                     y += h + 10.0;
                 }
                 Block::Quote(spans) => {
                     let spans = budget_spans(spans, &mut left, &mut cut);
                     let g = p.layout_job(job(&spans, 15.0, pal.subtle, width - 22.0));
                     let h = g.size().y;
-                    items.push((y, h, Item::Text { galley: g, x: 22.0, marker: None, deco: Deco::Quote }));
+                    items.push((y, h, Item::Text { galley: g, x: 22.0, marker: None, deco: Deco::Quote, links: span_links(&spans) }));
                     y += h + 10.0;
                 }
                 Block::Item { depth, marker, spans } => {
@@ -947,7 +1208,7 @@ impl RichView {
                     let g = p.layout_job(job(&spans, 15.0, body, width - ind - 22.0));
                     let m = p.layout_no_wrap(marker.clone(), FontId::proportional(15.0), pal.subtle);
                     let h = g.size().y;
-                    items.push((y, h, Item::Text { galley: g, x: ind + 22.0, marker: Some(m), deco: Deco::None }));
+                    items.push((y, h, Item::Text { galley: g, x: ind + 22.0, marker: Some(m), deco: Deco::None, links: span_links(&spans) }));
                     y += h + 4.0;
                 }
                 Block::Code(lines) => {
@@ -956,7 +1217,7 @@ impl RichView {
                     j.append(&budget_lines(lines, &mut left, &mut cut), 0.0, TextFormat::simple(FontId::monospace(13.0), pal.text));
                     let g = p.layout_job(j);
                     let h = g.size().y + 16.0;
-                    items.push((y, h, Item::Text { galley: g, x: 10.0, marker: None, deco: Deco::Code }));
+                    items.push((y, h, Item::Text { galley: g, x: 10.0, marker: None, deco: Deco::Code, links: Vec::new() }));
                     y += h + 10.0;
                 }
                 Block::Rule => {
@@ -978,6 +1239,7 @@ impl RichView {
                         take += 1;
                     }
                     if take == 0 {
+                        cut = true;
                         break;
                     }
                     let cells: Vec<Vec<Arc<Galley>>> = rows[..take]
@@ -1021,7 +1283,13 @@ impl RichView {
                 }
             }
         }
-        Layout { width, dark, items, total: y + 20.0, cut }
+        lay.items = items;
+        lay.y = y;
+        lay.next = k;
+        lay.left = left;
+        lay.cut = cut;
+        lay.done = finished || cut;
+        lay.total = y + 20.0;
     }
 
     /// Dibuja el documento en `area` con el desplazamiento propio; entrada de rueda y teclas incluida.
@@ -1043,14 +1311,58 @@ impl RichView {
             self.layout = Some(self.build(p, col_w, pal));
             self.scroll = f * self.layout.as_ref().map(|l| l.total).unwrap_or(0.0);
         }
+        // lo que falta de la maqueta, un tramo por fotograma
+        if let Some(mut lay) = self.layout.take() {
+            if !lay.done {
+                self.extend(&mut lay, p, pal, web_time::Instant::now() + std::time::Duration::from_millis(8));
+                ctx.request_repaint();
+            }
+            self.layout = Some(lay);
+        }
         let total = self.layout.as_ref().map(|l| l.total).unwrap_or(0.0);
         scroll_input(ctx, area, total, &mut self.scroll, hot, keys);
+        // búsqueda: coincidencias en lo maquetado (se recalculan mientras la maqueta crece)
+        self.find_hits();
+        if self.jump {
+            let lay = self.layout.as_ref().unwrap();
+            if let Some(&(k, a, _)) = self.hits.get(self.hit) {
+                if let Some((y, _, Item::Text { galley, .. })) = lay.items.get(k) {
+                    let r = galley.pos_from_cursor(egui::text::CCursor::new(a));
+                    let hy = *y + r.top();
+                    if hy < self.scroll + 20.0 || hy > self.scroll + area.height() - 60.0 {
+                        self.scroll = (hy - area.height() / 3.0).clamp(0.0, (total - area.height()).max(0.0));
+                    }
+                }
+                self.jump = false;
+            } else if lay.done {
+                self.jump = false;
+            }
+        }
+        // ir a un capítulo en cuanto su comienzo esté maquetado
+        if let Some(b) = self.want_block {
+            let lay = self.layout.as_ref().unwrap();
+            if let Some(&y) = lay.block_y.get(b) {
+                self.scroll = (y - 8.0).clamp(0.0, (total - area.height()).max(0.0));
+                self.want_block = None;
+            } else if lay.done {
+                self.want_block = None;
+            } else {
+                ctx.request_repaint();
+            }
+        }
         let lay = self.layout.as_ref().unwrap();
         let cut = lay.cut;
         let x0 = area.center().x - col_w / 2.0;
         let (top, bottom) = (self.scroll - 40.0, self.scroll + area.height() + 40.0);
         let cp = p.with_clip_rect(area);
-        for (y, h, it) in &lay.items {
+        let (sel_a, sel_b) = match self.sel {
+            Some((a, b)) if a <= b => (a, b),
+            Some((a, b)) => (b, a),
+            None => ((usize::MAX, 0), (0, 0)),
+        };
+        // textos visibles: elemento, origen y tamaño (para el ratón)
+        let mut vis: Vec<(usize, Pos2, egui::Vec2)> = Vec::new();
+        for (k, (y, h, it)) in lay.items.iter().enumerate() {
             if *y + *h < top {
                 continue;
             }
@@ -1059,7 +1371,7 @@ impl RichView {
             }
             let sy = area.top() + *y - self.scroll;
             match it {
-                Item::Text { galley, x, marker, deco } => {
+                Item::Text { galley, x, marker, deco, .. } => {
                     match deco {
                         Deco::Quote => {
                             cp.rect_filled(Rect::from_min_size(pos2(x0 + 6.0, sy), vec2(3.0, *h)), 1.5, pal.accent.gamma_multiply(0.7));
@@ -1073,7 +1385,24 @@ impl RichView {
                         cp.galley(pos2(x0 + *x - 20.0, sy), m.clone(), pal.subtle);
                     }
                     let ty = if *deco == Deco::Code { sy + 8.0 } else { sy };
-                    cp.galley(pos2(x0 + *x, ty), galley.clone(), pal.text);
+                    let origin = pos2(x0 + *x, ty);
+                    // selección y coincidencias, debajo del texto
+                    if self.sel.is_some() && k >= sel_a.0 && k <= sel_b.0 {
+                        let from = if k == sel_a.0 { sel_a.1 } else { 0 };
+                        let to = if k == sel_b.0 { sel_b.1 } else { galley.text().chars().count() };
+                        for r in char_rects(galley, from, to) {
+                            cp.rect_filled(r.translate(origin.to_vec2()), 2.0, pal.accent.gamma_multiply(0.3));
+                        }
+                    }
+                    let first = self.hits.partition_point(|h| h.0 < k);
+                    for (j, &(_, a, b)) in self.hits[first..].iter().enumerate().take_while(|(_, h)| h.0 == k) {
+                        let col = if first + j == self.hit { Color32::from_rgba_unmultiplied(255, 140, 0, 120) } else { Color32::from_rgba_unmultiplied(255, 220, 0, 90) };
+                        for r in char_rects(galley, a, b) {
+                            cp.rect_filled(r.translate(origin.to_vec2()), 2.0, col);
+                        }
+                    }
+                    cp.galley(origin, galley.clone(), pal.text);
+                    vis.push((k, origin, galley.size()));
                 }
                 Item::Rule => {
                     cp.line_segment([pos2(x0, sy), pos2(x0 + col_w, sy)], Stroke::new(1.0, pal.border));
@@ -1105,9 +1434,165 @@ impl RichView {
                 }
             }
         }
+        self.mouse(ctx, area, vis, hot, active, keys);
+        self.chapters(ctx, p, area, pal, active);
         scrollbar(ctx, p, area, total, &mut self.scroll, pal, active);
         if self.rich.truncated || cut {
             p.text(pos2(area.right() - 12.0, area.bottom() - 8.0), egui::Align2::RIGHT_BOTTOM, crate::i18n::t("(vista parcial)"), FontId::proportional(11.5), pal.subtle);
+        }
+    }
+}
+
+impl RichView {
+    /// (elemento, carácter) bajo `pos` entre los textos visibles; el más cercano si cae entre dos.
+    fn at(&self, vis: &[(usize, Pos2, egui::Vec2)], pos: Pos2) -> Option<(usize, usize)> {
+        let lay = self.layout.as_ref()?;
+        let &(k, o, _) = vis.iter().find(|(_, o, sz)| pos.y < o.y + sz.y).or(vis.last())?;
+        let Some((_, _, Item::Text { galley, .. })) = lay.items.get(k) else { return None };
+        // por encima del primero: su comienzo
+        let c = if pos.y < o.y { 0 } else { galley.cursor_from_pos(pos - o).index.0 };
+        Some((k, c))
+    }
+
+    /// Ratón: arrastrar selecciona, un clic en un enlace lo abre; Ctrl+A / Ctrl+C.
+    fn mouse(&mut self, ctx: &egui::Context, area: Rect, vis: Vec<(usize, Pos2, egui::Vec2)>, hot: bool, active: bool, keys: bool) {
+        let (pos, pressed, down, released, touch) = ctx.input(|i| (i.pointer.interact_pos(), i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released(), cfg!(target_os = "android") || i.any_touches()));
+        let in_text = pos.is_some_and(|q| area.contains(q) && q.x < area.right() - 16.0);
+        if active && hot && pressed && in_text {
+            self.press = pos;
+            if !touch {
+                self.sel = pos.and_then(|q| self.at(&vis, q)).map(|a| (a, a));
+            }
+        }
+        if let (Some(start), Some(q)) = (self.press, pos) {
+            if down && !touch && start.distance(q) > 3.0 {
+                if let (Some((a, _)), Some(b)) = (self.sel, self.at(&vis, q)) {
+                    self.sel = Some((a, b));
+                }
+                // cerca del borde, la vista sigue a la selección
+                let dy = if q.y < area.top() + 20.0 { -12.0 } else if q.y > area.bottom() - 20.0 { 12.0 } else { 0.0 };
+                if dy != 0.0 {
+                    self.scroll += dy;
+                    ctx.request_repaint();
+                }
+            }
+            if released {
+                // sin arrastrar: clic; en un enlace, se abre
+                if start.distance(q) <= 3.0 {
+                    self.sel = None;
+                    if let Some(url) = self.link_at(&vis, q) {
+                        self.follow(ctx, &url);
+                    }
+                }
+                self.press = None;
+            }
+        }
+        if !down {
+            self.press = None;
+        }
+        // el puntero de mano sobre un enlace
+        if hot && pos.is_some_and(|q| self.link_at(&vis, q).is_some()) {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if keys {
+            let (all, copy) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND, egui::Key::A), i.events.iter().any(|e| matches!(e, egui::Event::Copy))));
+            if all {
+                if let Some(lay) = &self.layout {
+                    let last = lay.items.iter().rposition(|it| matches!(it.2, Item::Text { .. }));
+                    if let (Some(f), Some(l)) = (lay.items.iter().position(|it| matches!(it.2, Item::Text { .. })), last) {
+                        let n = match &lay.items[l].2 {
+                            Item::Text { galley, .. } => galley.text().chars().count(),
+                            _ => 0,
+                        };
+                        self.sel = Some(((f, 0), (l, n)));
+                    }
+                }
+            }
+            if copy && self.has_sel() {
+                let t = self.sel_text();
+                ctx.copy_text(t);
+            }
+        }
+    }
+
+    /// Destino del enlace bajo `pos`, si lo hay.
+    fn link_at(&self, vis: &[(usize, Pos2, egui::Vec2)], pos: Pos2) -> Option<String> {
+        let lay = self.layout.as_ref()?;
+        let &(k, o, sz) = vis.iter().find(|(_, o, sz)| Rect::from_min_size(*o, *sz).contains(pos))?;
+        let Some((_, _, Item::Text { galley, links, .. })) = lay.items.get(k) else { return None };
+        if links.is_empty() || !Rect::from_min_size(o, sz).contains(pos) {
+            return None;
+        }
+        let c = galley.cursor_from_pos(pos - o).index.0;
+        // el cursor cae entre letras: vale la de antes o la de después
+        links.iter().find(|(a, b, _)| c >= *a && c < *b || (c == *b && c > *a)).map(|l| l.2.clone())
+    }
+
+    /// Abre un enlace: de la web en el navegador; de un libro, su capítulo; relativo de un Markdown, el archivo.
+    fn follow(&mut self, ctx: &egui::Context, url: &str) {
+        if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
+            ctx.open_url(egui::OpenUrl::new_tab(url));
+            return;
+        }
+        if url.starts_with('#') {
+            return;
+        }
+        let file = url.split('#').next().unwrap_or(url);
+        if let Some(&(_, b, _)) = self.rich.chapters.iter().find(|c| c.2 == file) {
+            self.want_block = Some(b);
+            return;
+        }
+        if let Some(dir) = &self.rich.base {
+            if !url.contains("://") {
+                let rel = file.replace("%20", " ");
+                let p = dir.join(&rel);
+                if crate::vfs::fs::metadata(&p).is_ok() {
+                    crate::fsys::open_external(&p);
+                }
+            }
+        }
+    }
+
+    /// Botón «Capítulos» de un libro, con la lista para saltar a cada uno.
+    fn chapters(&mut self, ctx: &egui::Context, p: &egui::Painter, area: Rect, pal: &Pal, active: bool) {
+        if self.rich.chapters.len() < 2 {
+            return;
+        }
+        let b = Rect::from_min_size(pos2(area.right() - 132.0, area.top() + 8.0), vec2(108.0, 26.0));
+        let (hover, clicked) = ctx.input(|i| (i.pointer.hover_pos().is_some_and(|q| b.contains(q)), i.pointer.primary_clicked() && i.pointer.interact_pos().is_some_and(|q| b.contains(q))));
+        p.rect_filled(b, 8.0, if hover || self.chapters_open { pal.hover } else { pal.surface });
+        p.text(b.center(), egui::Align2::CENTER_CENTER, crate::i18n::t("☰ Capítulos"), FontId::proportional(12.5), pal.text);
+        if active && clicked {
+            self.chapters_open = !self.chapters_open;
+            return;
+        }
+        if !self.chapters_open {
+            return;
+        }
+        let mut go = None;
+        let mut close = false;
+        let r = egui::Area::new(egui::Id::new("rich_chapters")).order(egui::Order::Foreground).fixed_pos(pos2(b.right() - 300.0, b.bottom() + 4.0)).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_width(300.0);
+                egui::ScrollArea::vertical().max_height((area.height() - 60.0).max(120.0)).show(ui, |ui| {
+                    for (k, (title, block, _)) in self.rich.chapters.iter().enumerate() {
+                        if ui.selectable_label(false, format!("{}. {title}", k + 1)).clicked() {
+                            go = Some(*block);
+                        }
+                    }
+                });
+            });
+            close = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        });
+        if ctx.input(|i| i.pointer.primary_clicked()) && !r.response.contains_pointer() && go.is_none() {
+            close = true;
+        }
+        if let Some(bk) = go {
+            self.want_block = Some(bk);
+            close = true;
+        }
+        if close {
+            self.chapters_open = false;
         }
     }
 }
@@ -1206,7 +1691,13 @@ pub(crate) fn layout_for_test(rich: Rich, width: f32) -> bool {
     let mut cut = false;
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         let p = ui.painter().clone();
-        cut = view.build(&p, width, &crate::theme::palette(true)).cut;
+        // la maquetación va por tramos: se sigue hasta acabar (o hasta el corte)
+        let pal = crate::theme::palette(true);
+        let mut lay = view.build(&p, width, &pal);
+        while !lay.done {
+            view.extend(&mut lay, &p, &pal, web_time::Instant::now() + std::time::Duration::from_millis(50));
+        }
+        cut = lay.cut;
     });
     out.textures_delta.clear();
     cut

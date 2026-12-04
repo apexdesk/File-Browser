@@ -196,7 +196,7 @@ impl App {
                 // con carpetas pequeñas, mejor FB_TASKS=<destino> sobre una carpeta grande)
                 let dst = std::env::temp_dir().join(format!("fb-selftest-tasks-{}", std::process::id()));
                 let _ = crate::vfs::fs::create_dir_all(&dst);
-                let srcs: Vec<PathBuf> = self.entries.iter().map(|e| self.cwd.join(&*e.name)).collect();
+                let srcs: Vec<PathBuf> = self.entries.iter().map(|e| e.path_in(&self.cwd)).collect();
                 for _ in 0..3 {
                     self.start_op(Op::Copy { srcs: srcs.clone(), dst: dst.clone(), mv: false, policy: Policy::Rename }, OpMeta::Other);
                 }

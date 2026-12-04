@@ -72,7 +72,8 @@ mod wl {
     use super::*;
     use std::io::{Read, Write};
     use std::os::fd::{AsFd, FromRawFd, OwnedFd};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use crate::vfs::sync::Mutex;
     use wayland_backend::client::{Backend, ObjectId};
     use wayland_client::globals::{registry_queue_init, GlobalListContents};
     use wayland_client::protocol::wl_buffer::WlBuffer;

@@ -7,7 +7,8 @@ use crate::vfs::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AO};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use crate::vfs::sync::Mutex;
 use std::time::{Duration};
 use web_time::{Instant, UNIX_EPOCH};
 
@@ -46,13 +47,29 @@ pub const F_LINK: u8 = 4;
 #[derive(Clone)]
 pub struct Entry {
     pub name: Box<str>,
+    /// El nombre tal como lo da el sistema, sólo si no es UTF-8 (en Unix un nombre puede tener
+    /// cualquier byte): `name` es entonces una versión legible con «�», que no sirve como ruta.
+    pub raw: Option<Box<std::ffi::OsStr>>,
     pub size: u64,
     pub mtime: i64,
     pub kind: Kind,
     pub flags: u8,
 }
 
+/// `Entry::raw` de un nombre: sólo se guarda si no es UTF-8.
+pub fn raw_name(os: &std::ffi::OsStr) -> Option<Box<std::ffi::OsStr>> {
+    if os.to_str().is_some() { None } else { Some(os.into()) }
+}
+
 impl Entry {
+    /// Ruta del elemento dentro de `dir`, con su nombre real (aunque no sea UTF-8).
+    pub fn path_in(&self, dir: &Path) -> PathBuf {
+        match &self.raw {
+            Some(r) => dir.join(&**r),
+            None => dir.join(&*self.name),
+        }
+    }
+
     #[inline]
     pub fn is_dir(&self) -> bool {
         self.flags & F_DIR != 0
@@ -81,13 +98,13 @@ pub fn kind_of_ext(ext: &str) -> Kind {
     match e {
         "jpg" | "jpeg" | "jpe" | "png" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "svg"
         | "avif" | "heic" | "heif" | "raw" | "cr2" | "cr3" | "nef" | "nrw" | "arw" | "srf" | "sr2" | "dng" | "orf" | "rw2"
-        | "pef" | "raf" | "srw" | "3fr" | "erf" | "kdc" | "mrw" | "x3f" | "psd" | "psb" | "xcf" | "blend" | "blend1" => {
+        | "pef" | "raf" | "srw" | "3fr" | "erf" | "kdc" | "mrw" | "x3f" | "psd" | "psb" | "xcf" | "blend" | "blend1" | "jxl" | "exr" | "hdr" => {
             Kind::Image
         }
         "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "flv" | "m4v" | "mpg" | "mpeg" => {
             Kind::Video
         }
-        "mp3" | "flac" | "wav" | "ogg" | "opus" | "m4a" | "aac" | "wma" | "aiff" => Kind::Audio,
+        "mp3" | "flac" | "wav" | "ogg" | "opus" | "m4a" | "aac" | "wma" | "aiff" | "aif" | "mka" | "weba" | "m4b" | "wv" | "ape" | "ac3" | "amr" | "caf" => Kind::Audio,
         "txt" | "md" | "rs" | "toml" | "json" | "yaml" | "yml" | "xml" | "html" | "htm" | "css"
         | "js" | "jsx" | "tsx" | "py" | "c" | "h" | "cpp" | "hpp" | "cc" | "java" | "go" | "sh"
         | "bat" | "ini" | "cfg" | "conf" | "log" | "csv" | "sql" | "lua" | "php" | "rb" | "cs"
@@ -97,7 +114,8 @@ pub fn kind_of_ext(ext: &str) -> Kind {
         "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "iso" | "deb" | "rpm"
         | "tgz" | "jar" => Kind::Archive,
         "pdf" | "doc" | "docx" | "odt" | "xls" | "xlsx" | "ods" | "ppt" | "pptx" | "odp" | "rtf"
-        | "epub" | "cbz" | "cbr" => Kind::Doc,
+        | "docm" | "dotx" | "dotm" | "xlsm" | "xltx" | "xltm" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" | "pps" | "pot" | "dot" | "xlt" | "odg" | "ott" | "ots" | "otp"
+        | "epub" | "cbz" | "cbr" | "cb7" | "cbt" => Kind::Doc,
         _ => Kind::Other,
     }
 }
@@ -152,6 +170,21 @@ fn is_hidden_meta(name: &str, _md: &fs::Metadata) -> bool {
 
 /// Para los recorridos (vista recursiva, búsquedas): oculto si empieza por punto y, en Windows,
 /// también si tiene el atributo «oculto» (sin pedir más datos: vienen con la propia entrada).
+/// Convención freedesktop: los nombres listados en `.hidden` de una carpeta se ocultan. Sólo se lee
+/// si es un archivo normal y pequeño (una FIFO o /dev/zero bloquearía o agotaría la memoria).
+pub fn hidden_list(dir: &Path) -> std::collections::HashSet<String> {
+    use std::io::Read;
+    let hp = dir.join(".hidden");
+    match fs::metadata(&hp) {
+        Ok(m) if m.v_is_file() => {
+            let mut s = String::new();
+            let _ = fs::File::open(&hp).and_then(|f| f.take(1 << 20).read_to_string(&mut s));
+            s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
+        }
+        _ => Default::default(),
+    }
+}
+
 pub fn is_hidden_entry(de: &fs::DirEntry) -> bool {
     if de.file_name().to_string_lossy().starts_with('.') {
         return true;
@@ -173,6 +206,7 @@ pub fn spawn_load(
     tx: Sender<LoadMsg>,
     ctx: egui::Context,
 ) {
+    let ctx = crate::vfs::bg(&ctx);
     crate::vfs::thread::spawn(move || {
         // carpeta espejo de un servidor SFTP: se refleja antes de leerla
         if let Err(e) = crate::sftp::sync_dir(&dir) {
@@ -191,20 +225,7 @@ pub fn spawn_load(
                 return;
             }
         };
-        // Convención freedesktop: los nombres listados en `.hidden` se ocultan.
-        // solo un archivo normal y pequeño (una FIFO o /dev/zero bloquearía o agotaría la memoria)
-        let hidden_list: std::collections::HashSet<String> = {
-            use std::io::Read;
-            let hp = dir.join(".hidden");
-            match fs::metadata(&hp) {
-                Ok(m) if m.v_is_file() => {
-                    let mut s = String::new();
-                    let _ = fs::File::open(&hp).and_then(|f| f.take(1 << 20).read_to_string(&mut s));
-                    s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
-                }
-                _ => Default::default(),
-            }
-        };
+        let hidden_list = hidden_list(&dir);
         let mut buf: Vec<Entry> = Vec::with_capacity(1024);
         let mut last = Instant::now();
         let mut target = 400usize;
@@ -247,6 +268,7 @@ pub fn spawn_load(
                 .unwrap_or(0);
             buf.push(Entry {
                 name: name.into_boxed_str(),
+                raw: raw_name(&de.file_name()),
                 size: if flags & F_DIR != 0 { 0 } else { md_eff.len() },
                 mtime,
                 kind,
@@ -273,7 +295,9 @@ pub fn spawn_load(
 
 /// Construye una entrada a partir de una ruta; `name` es lo que se guarda como nombre
 /// (ruta relativa en la vista recursiva, ruta absoluta en los resultados de búsqueda).
-pub fn entry_from_path(path: &Path, name: String) -> Option<Entry> {
+pub fn entry_from_path(path: &Path, name: &Path) -> Option<Entry> {
+    let raw = raw_name(name.as_os_str());
+    let name = name.to_string_lossy().replace('\\', "/");
     let md = fs::symlink_metadata(path).ok()?;
     let mut flags = 0u8;
     let mut md_eff = md;
@@ -306,6 +330,7 @@ pub fn entry_from_path(path: &Path, name: String) -> Option<Entry> {
         .unwrap_or(0);
     Some(Entry {
         name: name.into_boxed_str(),
+        raw,
         size: if flags & F_DIR != 0 { 0 } else { md_eff.len() },
         mtime,
         kind,
@@ -317,7 +342,8 @@ pub const DEEP_MAX: usize = 300_000;
 
 /// Listado recursivo: todos los elementos de `dir` y sus subcarpetas, con nombres relativos.
 pub fn spawn_load_deep(dir: PathBuf, hidden: bool, generation: u64, current: Arc<AtomicU64>, tx: Sender<LoadMsg>, ctx: egui::Context) {
-    crate::vfs::thread::spawn(move || {
+    let ctx = crate::vfs::bg(&ctx);
+    crate::vfs::spawn_bg(move || {
         let mut stack: Vec<PathBuf> = vec![dir.clone()];
         let mut buf: Vec<Entry> = Vec::with_capacity(1024);
         let mut total = 0usize;
@@ -334,13 +360,15 @@ pub fn spawn_load_deep(dir: PathBuf, hidden: bool, generation: u64, current: Arc
                 }
                 let p = de.path();
                 let Ok(rel) = p.strip_prefix(&dir) else { continue };
-                let Some(e) = entry_from_path(&p, rel.to_string_lossy().replace('\\', "/")) else { continue };
+                let Some(e) = entry_from_path(&p, rel) else { continue };
                 if de.file_type().map(|t| t.v_is_dir()).unwrap_or(false) {
                     stack.push(p);
                 }
                 buf.push(e);
                 total += 1;
                 if total >= DEEP_MAX {
+                    // la vista se corta aquí: se avisa (si no, parecería que no hay más)
+                    let _ = tx.send(LoadMsg::Warn(generation, crate::i18n::tf("Sólo se muestran los primeros {} elementos", &[&DEEP_MAX])));
                     break 'outer;
                 }
                 if buf.len() >= target || (last.elapsed() > Duration::from_millis(60) && !buf.is_empty()) {
@@ -508,6 +536,9 @@ pub fn build_order(entries: &[Entry], spec: &SortSpec) -> Vec<u32> {
 pub struct Progress {
     pub total: AtomicU64,
     pub done: AtomicU64,
+    /// `total`/`done` cuentan elementos, no bytes (mover dentro del mismo disco, extraer): la barra no
+    /// debe mostrarlos como tamaños ni velocidades
+    pub by_count: AtomicBool,
     pub finished: AtomicBool,
     pub label: Mutex<String>,
     pub errors: Mutex<Vec<String>>,
@@ -625,7 +656,7 @@ fn count_tree(p: &Path, cancel: &AtomicBool) -> u64 {
 
 /// Borra definitivamente un árbol elemento a elemento, contando el progreso y atendiendo a la
 /// cancelación (lo ya borrado no vuelve). Sin seguir enlaces.
-fn delete_tree(p: &Path, prog: &Progress, ctx: &egui::Context) -> std::io::Result<()> {
+fn delete_tree(p: &Path, prog: &Progress, ctx: &crate::vfs::Ctx) -> std::io::Result<()> {
     if prog.cancelled() {
         return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, crate::i18n::t("cancelado")));
     }
@@ -1176,7 +1207,7 @@ fn unretire(p: &Path) -> Result<(), String> {
 #[cfg(test)]
 pub(crate) mod test_trash {
     use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
+    use crate::vfs::sync::Mutex;
 
     static BINS: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
 
@@ -1225,7 +1256,13 @@ pub(crate) mod test_trash {
 fn merge_tree(src: &Path, dst: &Path, mv: bool, prog: &Progress, buf: &mut Vec<u8>, xdev: bool) -> std::io::Result<Vec<(PathBuf, PathBuf)>> {
     let mut placed = Vec::new();
     let mut failed = 0usize;
-    merge_into(src, dst, mv, prog, buf, xdev, &mut placed, &mut failed)?;
+    match merge_into(src, dst, mv, prog, buf, xdev, &mut placed, &mut failed) {
+        Ok(()) => {}
+        // cancelado a mitad: lo ya colocado se queda en el destino, así que se devuelve igualmente
+        // para que «Deshacer» pueda retirarlo (y recuperar lo reemplazado de la papelera)
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted && !placed.is_empty() => return Ok(placed),
+        Err(e) => return Err(e),
+    }
     if failed > 0 && placed.is_empty() {
         return Err(std::io::Error::other(t("la copia no se completó")));
     }
@@ -1284,10 +1321,45 @@ fn merge_into(src: &Path, dst: &Path, mv: bool, prog: &Progress, buf: &mut Vec<u
 }
 
 pub fn run_op(op: Op, ctx: egui::Context) -> Arc<Progress> {
+    let ctx = crate::vfs::bg(&ctx);
     let prog = Arc::new(Progress::default());
     let p = prog.clone();
-    crate::vfs::thread::spawn(move || {
+    crate::vfs::spawn_bg(move || {
         match op {
+            // subir a un servidor SFTP (desde el disco local)
+            Op::Copy { srcs, dst, mv, policy } if crate::sftp::is_remote(&dst) && !srcs.iter().any(|s| crate::sftp::is_remote(s)) => {
+                *p.label.lock().unwrap() = t("Calculando…").into();
+                let total = srcs.iter().fold(0u64, |a, s| a.saturating_add(tree_size(s, Some(&p.cancel))));
+                p.total.store(total.max(1), AO::Relaxed);
+                ctx.request_repaint();
+                let replace = matches!(policy, Policy::Replace | Policy::Merge);
+                let errs = crate::sftp::upload_into(&srcs, &dst, replace, &p.cancel, &p.done, &p.label);
+                let ok = errs.is_empty() && !p.cancelled();
+                p.errors.lock().unwrap().extend(errs);
+                if ok {
+                    for s in &srcs {
+                        if let Some(n) = s.file_name() {
+                            p.created.lock().unwrap_or_else(|e| e.into_inner()).push(n.to_string_lossy().into_owned());
+                        }
+                    }
+                    // mover: lo local se borra sólo si todo subió bien
+                    if mv {
+                        for s in &srcs {
+                            let r = if s.v_is_dir() { fs::remove_dir_all(s) } else { fs::remove_file(s) };
+                            if let Err(e) = r {
+                                p.errors.lock().unwrap().push(format!("{}: {e}", s.display()));
+                            }
+                        }
+                    }
+                }
+            }
+            // borrar en un servidor SFTP: no hay papelera allí, se borra del servidor
+            Op::Trash(list) | Op::Delete(list) if !list.is_empty() && list.iter().all(|s| crate::sftp::is_remote(s)) => {
+                p.by_count.store(true, AO::Relaxed);
+                p.total.store(list.len() as u64, AO::Relaxed);
+                let errs = crate::sftp::delete_remote(&list, &p.cancel, &p.done);
+                p.errors.lock().unwrap().extend(errs);
+            }
             Op::Copy { srcs, dst, mv, policy } => {
                 *p.label.lock().unwrap() = t("Calculando…").into();
                 // si después se borra algo (origen, destino reemplazado), cada copia se lleva antes al disco
@@ -1308,6 +1380,10 @@ pub fn run_op(op: Op, ctx: egui::Context) -> Arc<Progress> {
                     .collect();
                 // lo que hay que bajar de un servidor SFTP cuenta además de la copia
                 let fetch = crate::sftp::missing_bytes(&srcs);
+                // todo se mueve con `rename` (coste 1 por elemento) y no hay nada que bajar: se cuentan elementos
+                if fetch == 0 && dst_vol.is_some() && srcs.iter().all(|s| volume_of(s) == dst_vol) {
+                    p.by_count.store(true, AO::Relaxed);
+                }
                 p.total.store(costs.iter().fold(fetch, |a, &c| a.saturating_add(c)).max(1), AO::Relaxed);
                 let mut buf: Vec<u8> = Vec::new();
                 for (src, cost) in srcs.into_iter().zip(costs) {
@@ -1323,7 +1399,9 @@ pub fn run_op(op: Op, ctx: egui::Context) -> Arc<Progress> {
                         continue;
                     }
                     let canon = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-                    if src.v_is_dir() && canon(&dst).starts_with(canon(&src)) {
+                    // un enlace simbólico a una carpeta se copia como enlace (no se sigue): no hay bucle
+                    let src_dir = fs::symlink_metadata(&src).is_ok_and(|m| m.v_is_dir());
+                    if src_dir && canon(&dst).starts_with(canon(&src)) {
                         p.errors.lock().unwrap().push(tf("{name}: no se puede copiar dentro de sí misma", &[&name]));
                         continue;
                     }
@@ -1472,12 +1550,12 @@ pub struct OpenFail {
 }
 
 static OPEN_FAILS: Mutex<Vec<OpenFail>> = Mutex::new(Vec::new());
-static OPEN_CTX: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
+static OPEN_CTX: std::sync::OnceLock<crate::vfs::Ctx> = std::sync::OnceLock::new();
 
 /// La interfaz da su contexto para que un fallo al abrir (que llega desde otro hilo) se vea en seguida.
 pub fn set_open_ctx(ctx: &egui::Context) {
     if OPEN_CTX.get().is_none() {
-        let _ = OPEN_CTX.set(ctx.clone());
+        let _ = OPEN_CTX.set(crate::vfs::bg(ctx));
     }
 }
 
@@ -1571,6 +1649,48 @@ fn open_external_native(path: &Path) {
         open_failed(path, e, false);
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows, target_os = "android")))]
+    let _ = path;
+}
+
+/// ¿Se puede mandar un archivo a la impresora desde aquí?
+pub fn can_print() -> bool {
+    cfg!(any(target_os = "linux", target_os = "macos", windows))
+}
+
+/// Manda el archivo a la impresora predeterminada: `lp` (CUPS) en Linux y macOS, el verbo «print» de
+/// su aplicación en Windows. Si falla se avisa como al abrir (`take_open_failures`).
+pub fn print_file(path: &Path) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let p = path.to_path_buf();
+        crate::vfs::thread::spawn(move || {
+            let out = std::process::Command::new("lp").arg("--").arg(&p).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).output();
+            match out {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => {
+                    let e = String::from_utf8_lossy(&o.stderr).trim().lines().last().unwrap_or("").to_string();
+                    open_failed(&p, if e.is_empty() { tf("{} terminó con el código {}", &[&"lp", &o.status.code().unwrap_or(-1)]) } else { e }, false);
+                }
+                Err(e) => open_failed(&p, format!("lp: {e}"), false),
+            }
+        });
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(hwnd: isize, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize;
+        }
+        let wide = |s: &std::ffi::OsStr| -> Vec<u16> { s.encode_wide().chain(std::iter::once(0)).collect() };
+        let (op, file) = (wide("print".as_ref()), wide(path.as_os_str()));
+        let r = unsafe { ShellExecuteW(0, op.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 0) };
+        if r <= 32 {
+            let msg = if r == 31 { t("no hay ninguna aplicación asociada").to_string() } else { std::io::Error::from_raw_os_error(r as i32).to_string() };
+            open_failed(path, msg, false);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let _ = path;
 }
 
@@ -2452,8 +2572,8 @@ mod safe_tests {
         let b = tmpd("ts");
         fs::write(b.join("v.ts"), &v).unwrap();
         fs::write(b.join("c.ts"), "let a = 1;\n".repeat(60)).unwrap();
-        assert_eq!(entry_from_path(&b.join("v.ts"), "v.ts".into()).unwrap().kind, Kind::Video);
-        assert_eq!(entry_from_path(&b.join("c.ts"), "c.ts".into()).unwrap().kind, Kind::Text);
+        assert_eq!(entry_from_path(&b.join("v.ts"), Path::new("v.ts")).unwrap().kind, Kind::Video);
+        assert_eq!(entry_from_path(&b.join("c.ts"), Path::new("c.ts")).unwrap().kind, Kind::Text);
         let _ = fs::remove_dir_all(&b);
     }
 

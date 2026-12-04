@@ -838,7 +838,7 @@ impl Images {
         if let Some(t) = self.tex.get(p) {
             return t.as_ref().map(|t| t.id());
         }
-        if crate::vfs::WEB {
+        if !crate::vfs::THREADS {
             // sin hilos: se decodifica aquí, una vez
             let d = decode_icon_image(p);
             if self.tex.len() >= IMG_CACHE {
@@ -855,7 +855,7 @@ impl Images {
         if self.tx.is_none() {
             let (tx, req) = channel::<PathBuf>();
             let (res_tx, rx) = channel();
-            let c = ctx.clone();
+            let c = crate::vfs::bg(ctx);
             crate::thumbs::spawn_decoder("fb-foldericon-img", move || {
                 while let Ok(p) = req.recv() {
                     let d = decode_icon_image(&p);
@@ -897,7 +897,7 @@ pub struct IconState {
     last_gen: u64,
     last_os: bool,
     /// carpetas de favoritos que no existen (se comprueba en un hilo)
-    missing: std::sync::Arc<std::sync::Mutex<HashSet<PathBuf>>>,
+    missing: std::sync::Arc<crate::vfs::sync::Mutex<HashSet<PathBuf>>>,
     missing_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     missing_at: Option<web_time::Instant>,
     /// arrastre para reordenar favoritos: índice de origen
@@ -1021,7 +1021,7 @@ impl IconState {
         let due = self.missing_at.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(10));
         if due && !self.missing_busy.swap(true, Ordering::AcqRel) {
             self.missing_at = Some(web_time::Instant::now());
-            let (list, out, busy, c) = (all.to_vec(), self.missing.clone(), self.missing_busy.clone(), ctx.clone());
+            let (list, out, busy, c) = (all.to_vec(), self.missing.clone(), self.missing_busy.clone(), crate::vfs::bg(ctx));
             crate::vfs::thread::spawn(move || {
                 let gone: HashSet<PathBuf> = list.into_iter().filter(|p| !p.v_is_dir()).collect();
                 let changed = {

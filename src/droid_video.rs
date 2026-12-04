@@ -5,7 +5,8 @@ use crate::vfs::{KindV as _, PathV as _};
 use egui::ColorImage;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use crate::vfs::sync::Mutex;
 use web_time::Instant;
 
 /// En Android el sistema ya trae los códecs: siempre hay reproducción (si el formato no se admite,
@@ -32,6 +33,9 @@ pub struct Player {
     pub tex: Option<egui::TextureHandle>,
     pub has_audio: bool,
     pub error: Option<String>,
+    /// volumen 0..100
+    pub volume: u8,
+    gain: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl Player {
@@ -51,7 +55,20 @@ impl Player {
             tex: None,
             has_audio: info.as_ref().map(|i| i.has_audio).unwrap_or(false),
             error: if info.is_none() { Some(crate::i18n::t("formato no admitido por el sistema").into()) } else { None },
+            volume: 100,
+            gain: Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())),
         }
+    }
+
+    /// Cambia el volumen en marcha.
+    pub fn set_volume(&mut self, v: u8) {
+        self.volume = v.min(100);
+        self.gain.store((self.volume as f32 / 100.0).to_bits(), Ordering::Relaxed);
+    }
+
+    /// Aviso para mostrar bajo los controles (ninguno en Android).
+    pub fn note(&self) -> Option<String> {
+        None
     }
 
     pub fn playing(&self) -> bool {
@@ -71,10 +88,10 @@ impl Player {
         self.stop();
         self.error = None;
         let g = self.shared.epoch.load(Ordering::SeqCst);
-        let (shared, ctx, path) = (self.shared.clone(), self.ctx.clone(), self.path.clone());
+        let (shared, ctx, path, gain) = (self.shared.clone(), self.ctx.clone(), self.path.clone(), self.gain.clone());
         crate::vfs::thread::spawn(move || {
             let alive = || shared.epoch.load(Ordering::SeqCst) == g;
-            let mut o = crate::droid::Opts { audio: true, realtime: true, max_w: 1280, bytes: false };
+            let mut o = crate::droid::Opts { audio: true, realtime: true, max_w: 1280, bytes: false, volume: Some(gain) };
             let mut on_frame = |w: usize, h: usize, px: Vec<u8>| {
                 if !alive() {
                     return false;

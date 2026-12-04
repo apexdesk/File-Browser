@@ -107,7 +107,7 @@ impl Frame {
     /// The page in progress closed and kept.
     fn close_page(&mut self) {
         let g = self.page.unwrap_or(Geom { w: 612.0, h: 792.0, m: [72.0; 4], new_page: true });
-        let page = Page { width: g.w, height: g.h, background: None, items: std::mem::take(&mut self.items), text: std::mem::take(&mut self.text) };
+        let page = Page { width: g.w, height: g.h, background: None, items: std::mem::take(&mut self.items), text: std::mem::take(&mut self.text), clipped: false };
         self.pages.push(Out { page, sec: self.sec, first_of_sec: self.first_of_sec });
         if self.pages.len() >= self.max_pages {
             self.full = true;

@@ -221,6 +221,25 @@ impl SysIcons {
     }
 }
 
+/// Icono que el sistema muestra para una ruta (un programa, una aplicación .app). Bloquea: llamar desde
+/// un hilo de trabajo.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn path_icon(path: &str) -> Option<Decoded> {
+    #[cfg(windows)]
+    {
+        // el shell necesita COM en este hilo (si ya estaba, la llamada no cambia nada)
+        // SAFETY: inicialización de COM del hilo actual; no se desinicializa (el hilo puede reusarse).
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        win::icon_for_path(path)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::thumbs::guarded(|| mac::icon_for_path(path)).flatten()
+    }
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 struct PathIcons {
     tx: std::sync::mpsc::Sender<String>,

@@ -3,3 +3,5 @@
 /dist
 *.apk
 *.exe
+# el cliente web compilado (server/build-web.sh); fb_worker.js, boot.js e index.html sí van en el repositorio
+/server/webui/filebrowser_*

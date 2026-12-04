@@ -70,6 +70,8 @@ pub(crate) struct Page {
     pub items: Vec<Item>,
     /// Text in points, turned into page fractions when asked for.
     pub text: Vec<TextRun>,
+    /// A sheet cut to the rows and columns shown: it has more.
+    pub clipped: bool,
 }
 
 impl Page {
@@ -246,7 +248,7 @@ mod tests {
         let mut fonts = FontCache::new(crate::Fonts::none());
         let pic = pixmap(2, 2, &[255; 16]);
         for (w, h) in [(100.0, 100.0), (f32::NAN, f32::NAN), (0.0, 1e30), (1e-30, 1.0)] {
-            let page = Page { width: w, height: h, background: None, items: items.clone(), text: Vec::new() };
+            let page = Page { width: w, height: h, background: None, items: items.clone(), text: Vec::new(), clipped: false };
             let _ = render(&page, 64, &mut fonts, &mut |_| pic.clone(), &crate::Limits::default(), &|| false);
         }
     }

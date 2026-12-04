@@ -41,6 +41,14 @@ impl Doc {
         self.sheets.len()
     }
 
+    pub fn page_name(&self, n: usize) -> Option<String> {
+        self.sheets.get(n).map(|s| s.name.clone()).filter(|s| !s.is_empty())
+    }
+
+    pub fn clipped(&mut self, n: usize) -> bool {
+        self.sheets.get(n).is_some_and(|s| s.clipped)
+    }
+
     fn page(&mut self, n: usize) -> Result<&Page, Error> {
         let sh = self.sheets.get(n).ok_or(Error::NoSuchPage)?;
         if !self.pages.iter().any(|(i, _)| *i == n) {
@@ -149,7 +157,9 @@ fn read(pkg: &Package, limits: &Limits) -> Result<(Vec<Sheet>, CellStyles), Erro
         match r.next() {
             Ev::Start(t) if t.local() == "table" => {
                 let hidden = t.attr("style-name").is_some_and(|s| f.st.props("table", Some(&s), "table-properties").get("display") == Some("false"));
-                let sh = read_table(&mut r, &mut f, default_xf);
+                let name = t.attr("name").map(|v| v.into_owned()).unwrap_or_default();
+                let mut sh = read_table(&mut r, &mut f, default_xf);
+                sh.name = name;
                 if !hidden && sheets.len() < limits.max_pages.max(1) {
                     sheets.push(sh);
                 }
@@ -208,7 +218,12 @@ fn read_table(r: &mut Reader, f: &mut Formats, default_xf: usize) -> Sheet {
                         row_style = t.attr("default-cell-style-name").map(|s| s.into_owned());
                         row_cells_at = sh.cells.len();
                         if row >= MAX_ROWS {
-                            // The rest of the sheet is not shown.
+                            // The rest of the sheet is not shown. A row repeated
+                            // thousands of times is the filler that closes most
+                            // sheets, not data.
+                            if row_repeat < 1000 {
+                                sh.clipped = true;
+                            }
                             skip_table(r);
                             return sh;
                         }
