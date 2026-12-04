@@ -1653,6 +1653,7 @@ mod archive_link_tests {
     /// Nombres que no son UTF-8: tar los conserva byte a byte.
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "APFS no admite nombres que no son UTF-8")]
     fn tar_keeps_non_utf8_names() {
         use std::os::unix::ffi::OsStrExt;
         let d = tmpd("nonutf8");

@@ -1714,6 +1714,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    // carpetas XDG: sólo en unix (en Windows además no se puede abrir una carpeta como archivo)
+    #[cfg(unix)]
     #[test]
     fn sello_cambia_al_instalar_una_aplicacion() {
         let d = tmp("stamp");

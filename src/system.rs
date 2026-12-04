@@ -251,7 +251,9 @@ fn read_capped<S: Timed>(s: &mut S, cap: usize, end: std::time::Instant, line: b
     let mut b = [0u8; 4096];
     loop {
         let left = end.checked_duration_since(std::time::Instant::now()).filter(|d| !d.is_zero())?;
-        s.set_to(left).ok()?;
+        // macOS rechaza cambiar el plazo (EINVAL) en un socket cuyo otro extremo ya cerró el envío;
+        // entonces la lectura no se bloquea (devuelve lo pendiente y luego 0), así que se sigue
+        let _ = s.set_to(left);
         let want = if line { 1 } else { b.len() };
         let n = match s.read(&mut b[..want]) {
             Ok(n) => n,
@@ -1128,8 +1130,12 @@ mod tests {
 
     #[test]
     fn targets() {
-        assert_eq!(parse_target("file:///tmp/a%20b"), Some(PathBuf::from("/tmp/a b")));
-        assert_eq!(parse_target("/tmp/x/../y/./z"), Some(PathBuf::from("/tmp/y/z")));
+        // rutas Unix: en Windows «/tmp» se resuelve contra la unidad actual
+        #[cfg(unix)]
+        {
+            assert_eq!(parse_target("file:///tmp/a%20b"), Some(PathBuf::from("/tmp/a b")));
+            assert_eq!(parse_target("/tmp/x/../y/./z"), Some(PathBuf::from("/tmp/y/z")));
+        }
         assert!(parse_target("").is_none());
         assert_eq!(pct_decode(b"100%"), b"100%");
         assert_eq!(pct_decode(b"%zz%41"), b"%zzA");

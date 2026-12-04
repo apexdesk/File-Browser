@@ -849,7 +849,8 @@ mod hostile_tests {
         fn go(base: &Path, d: &Path, out: &mut Vec<String>) {
             for e in fs::read_dir(d).unwrap().flatten() {
                 let p = e.path();
-                out.push(p.strip_prefix(base).unwrap().to_string_lossy().into_owned());
+                // con «/» también en Windows
+                out.push(p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/"));
                 if fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
                     go(base, &p, out);
                 }

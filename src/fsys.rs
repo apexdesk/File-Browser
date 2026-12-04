@@ -2452,6 +2452,7 @@ mod safe_tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "APFS no admite nombres que no son UTF-8")]
     fn non_utf8_names_survive() {
         use std::os::unix::ffi::OsStrExt;
         let b = tmpd("nonutf8");
@@ -2581,7 +2582,9 @@ mod safe_tests {
     fn case_alias_needs_same_file() {
         let b = tmpd("case");
         fs::write(b.join("foo.txt"), b"1").unwrap();
-        assert!(!case_alias(&b.join("foo.txt"), &b.join("Foo.txt")), "no existe «Foo.txt»");
+        // si el sistema no distingue mayúsculas (APFS, NTFS) «Foo.txt» es el mismo archivo
+        let insensitive = b.join("Foo.txt").exists();
+        assert_eq!(case_alias(&b.join("foo.txt"), &b.join("Foo.txt")), insensitive);
         assert!(!case_alias(&b.join("foo.txt"), &b.join("bar.txt")));
         // en un sistema que distingue mayúsculas son dos archivos distintos
         fs::write(b.join("Foo.txt"), b"2").unwrap();
