@@ -895,6 +895,11 @@ mod tests {
         let s = start(true, 1 << 20);
         std::fs::write(s.dir.join("raiz/Uno"), "A").unwrap();
         std::fs::write(s.dir.join("raiz/uno"), "B").unwrap();
+        if std::fs::read_to_string(s.dir.join("raiz/Uno")).unwrap() == "B" {
+            // el sistema no distingue mayúsculas (APFS): es un solo archivo y no hay nada que pisar
+            let _ = std::fs::remove_dir_all(&s.dir);
+            return;
+        }
         assert_eq!(op(&s, "op=mv&p=raiz/Uno&to=raiz/uno"), 409);
         assert_eq!(std::fs::read_to_string(s.dir.join("raiz/uno")).unwrap(), "B");
         assert_eq!(std::fs::read_to_string(s.dir.join("raiz/Uno")).unwrap(), "A");
